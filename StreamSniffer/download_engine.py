@@ -217,10 +217,15 @@ def pick_best_variant_and_audio(m3u8_text, base_url, max_height=0):
 
 def _strip_fake_ts_header(data):
     if len(data) > 400 and data[0] != 0x47:
-        limit = min(262144, len(data) - 377)
-        for i in range(1, limit):
-            if data[i] == 0x47 and data[i + 188] == 0x47 and data[i + 376] == 0x47:
-                return data[i:]
+        limit = min(2 * 1024 * 1024, len(data) - 377)
+        pos = 1
+        while pos < limit:
+            idx = data.find(b"\x47", pos, limit)
+            if idx == -1:
+                break
+            if data[idx + 188] == 0x47 and data[idx + 376] == 0x47:
+                return data[idx:]
+            pos = idx + 1
     return data
 
 
@@ -228,12 +233,21 @@ def _strip_fake_fmp4_header(data):
     if len(data) > 32:
         box = data[4:8]
         if box not in (b"ftyp", b"styp", b"sidx", b"moof", b"moov", b"free", b"mdat", b"emsg"):
-            limit = min(262144, len(data) - 8)
+            limit = min(2 * 1024 * 1024, len(data) - 8)
             best = -1
-            for marker in (b"styp", b"ftyp", b"sidx", b"moof"):
-                pos = data.find(marker, 4, limit)
-                if pos >= 4 and (best == -1 or pos - 4 < best):
-                    best = pos - 4
+            for marker in (b"ftyp", b"styp", b"sidx", b"moof"):
+                pos = 4
+                while pos < limit:
+                    idx = data.find(marker, pos, limit)
+                    if idx == -1:
+                        break
+                    box_start = idx - 4
+                    box_size = int.from_bytes(data[box_start:idx], "big")
+                    if 8 <= box_size <= len(data) - box_start:
+                        if best == -1 or box_start < best:
+                            best = box_start
+                        break
+                    pos = idx + 4
             if best > 0:
                 return data[best:]
     return data
@@ -595,8 +609,9 @@ def _download_track(label, m3u8_text, base_url, headers, work_dir, prefix, threa
     local_maps = {}
     for i, m_url in enumerate(parsed["maps"]):
         m_name = f"{prefix}_init_{i}.mp4"
+        m_data = _strip_fake_fmp4_header(fetch_bytes(m_url, headers, timeout=25))
         with open(os.path.join(work_dir, m_name), "wb") as f:
-            f.write(fetch_bytes(m_url, headers, timeout=25))
+            f.write(m_data)
         local_maps[i] = m_name
 
     local_keys = {}
@@ -1138,11 +1153,13 @@ def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None)
                         "-i",
                         a_local,
                         "-map",
-                        "0:v:0",
+                        "0:V:0",
                         "-map",
                         "1:a:0?",
                     ]
-                cmd += ["-c", "copy", "-fflags", "+genpts", "-movflags", "+faststart", "-f", "mp4", staging_file]
+                else:
+                    cmd += ["-map", "0:V?", "-map", "0:a?"]
+                cmd += ["-sn", "-dn", "-c", "copy", "-fflags", "+genpts", "-movflags", "+faststart", "-f", "mp4", staging_file]
                 mux_ok = _try_mux(cmd)
 
                 # Stage 2 fallback: direct binary concat when HLS playlist mux fails & track is unencrypted
@@ -1158,12 +1175,35 @@ def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None)
                         if a_cat:
                             if not a_fmp4:
                                 cmd2 += ["-f", "mpegts"]
-                            cmd2 += ["-i", a_cat, "-map", "0:v:0", "-map", "1:a:0?"]
-                        cmd2_copy = cmd2 + ["-c", "copy", "-movflags", "+faststart", "-f", "mp4", staging_file]
+                            cmd2 += ["-i", a_cat, "-map", "0:V:0", "-map", "1:a:0?"]
+                        else:
+                            cmd2 += ["-map", "0:V?", "-map", "0:a?"]
+                        cmd2_copy = cmd2 + ["-sn", "-dn", "-c", "copy", "-movflags", "+faststart", "-f", "mp4", staging_file]
                         mux_ok = _try_mux(cmd2_copy)
                         if not mux_ok:
-                            cmd2_aac = cmd2 + ["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4", staging_file]
+                            cmd2_aac = cmd2 + ["-sn", "-dn", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4", staging_file]
                             mux_ok = _try_mux(cmd2_aac)
+                        if not mux_ok and ("apng" in mux_err.lower() or "could not find tag" in mux_err.lower()):
+                            # Explicitly skip image/apng streams by probing real video codec index
+                            ffprobe_bin = re.sub(r"ffmpeg(\.exe)?$", r"ffprobe\1", ffmpeg_bin, flags=re.I)
+                            if os.path.isfile(ffprobe_bin) or shutil.which(ffprobe_bin):
+                                try:
+                                    pr = subprocess.run(
+                                        [ffprobe_bin, "-v", "error", "-show_entries", "stream=index,codec_type,codec_name", "-of", "json", v_cat],
+                                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, **kw
+                                    )
+                                    strms = json.loads(pr.stdout or "{}").get("streams") or []
+                                    v_idxs = [s["index"] for s in strms if s.get("codec_type") == "video" and s.get("codec_name") not in ("apng", "png", "mjpeg", "webp", "bmp")]
+                                    if v_idxs:
+                                        cmd3 = [ffmpeg_bin, "-y", "-fflags", "+genpts+discardcorrupt", "-i", v_cat]
+                                        if a_cat:
+                                            cmd3 += ["-i", a_cat, "-map", f"0:{v_idxs[0]}", "-map", "1:a:0?"]
+                                        else:
+                                            cmd3 += ["-map", f"0:{v_idxs[0]}", "-map", "0:a?"]
+                                        cmd3 += ["-sn", "-dn", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4", staging_file]
+                                        mux_ok = _try_mux(cmd3)
+                                except Exception:
+                                    pass
             except Exception as exc:
                 if cancel_event and cancel_event.is_set():
                     raise
