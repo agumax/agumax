@@ -34,7 +34,7 @@ BG_HEADER = "#111318"
 BG_ROW = "#111318"
 BG_ROW_ALT = "#12151C"
 BG_ROW_HOVER = "#181C24"
-BG_ROW_SELECTED = "#1C2331"
+BG_ROW_SELECTED = "#261812"
 BG_INPUT = "#0E1015"
 BG_BTN = "#1B202C"
 BG_BTN_HOVER = "#252B3B"
@@ -65,6 +65,8 @@ VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".flv", ".ts", ".m4v", ".
 AUDIO_EXTS = {".mp3", ".aac", ".flac", ".wav", ".ogg", ".m4a", ".opus", ".wma"}
 DOC_EXTS = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".srt", ".vtt", ".ass", ".csv", ".md"}
 ARCHIVE_EXTS = {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".iso"}
+PROGRAM_EXTS = {".exe", ".msi", ".dmg", ".pkg", ".deb", ".rpm", ".appimage", ".apk", ".bat", ".cmd"}
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".bmp", ".ico", ".tiff"}
 
 BADGE_COLORS = {
     "MP4": ("#38BDF8", "#13293D"),
@@ -77,6 +79,9 @@ BADGE_COLORS = {
     "M4A": ("#F472B6", "#351728"),
     "PDF": ("#F87171", "#38181D"),
     "SRT": ("#34D399", "#123228"),
+    "EXE": ("#FB923C", "#2D1A12"),
+    "PNG": ("#34D399", "#123228"),
+    "JPG": ("#34D399", "#123228"),
 }
 
 
@@ -108,6 +113,10 @@ def detect_category(filename: str, url: str = "", stream_type: str = "") -> str:
         return "document"
     if ext in ARCHIVE_EXTS:
         return "archive"
+    if ext in PROGRAM_EXTS:
+        return "program"
+    if ext in IMAGE_EXTS:
+        return "image"
     if "m3u8" in (url or "").lower():
         return "video"
     return "other"
@@ -902,6 +911,8 @@ class StreamSnifferApp:
         self._add_nav_item(nav_area, "cat", "audio", "♪", "Nhạc")
         self._add_nav_item(nav_area, "cat", "document", "📄", "Tài liệu")
         self._add_nav_item(nav_area, "cat", "archive", "🗜", "File nén")
+        self._add_nav_item(nav_area, "cat", "program", "⊞", "Chương trình")
+        self._add_nav_item(nav_area, "cat", "image", "🖼", "Hình ảnh")
         self._add_nav_item(nav_area, "cat", "other", "📦", "Khác")
 
         self._add_nav_section(nav_area, "CÔNG CỤ", top_pad=12)
@@ -1262,6 +1273,8 @@ class StreamSnifferApp:
             ("cat", "audio"): sum(1 for x in self.items if x.category == "audio"),
             ("cat", "document"): sum(1 for x in self.items if x.category == "document"),
             ("cat", "archive"): sum(1 for x in self.items if x.category == "archive"),
+            ("cat", "program"): sum(1 for x in self.items if x.category == "program"),
+            ("cat", "image"): sum(1 for x in self.items if x.category == "image"),
             ("cat", "other"): sum(1 for x in self.items if x.category == "other"),
         }
 
@@ -1274,6 +1287,8 @@ class StreamSnifferApp:
             ("cat", "audio"): "Danh mục: Nhạc",
             ("cat", "document"): "Danh mục: Tài liệu",
             ("cat", "archive"): "Danh mục: File nén",
+            ("cat", "program"): "Danh mục: Chương trình",
+            ("cat", "image"): "Danh mục: Hình ảnh",
             ("cat", "other"): "Danh mục: Khác",
         }
         self.header_title.configure(text=title_map.get(self.active_filter, "Tất cả tải xuống"))
@@ -1483,6 +1498,14 @@ class StreamSnifferApp:
     def _show_context_menu(self, event, item_id: str):
         self._select_item(item_id)
         self.ctx_item_id = item_id
+        item = self._find_item(item_id)
+        if item:
+            can_resume = item.status in ("paused", "error", "queued", "cancelled")
+            can_pause = item.status == "downloading"
+            can_open = item.status == "completed" and os.path.exists(item.out_file)
+            self.ctx_menu.entryconfigure("Mở file", state="normal" if can_open else "disabled")
+            self.ctx_menu.entryconfigure("Tiếp tục", state="normal" if can_resume else "disabled")
+            self.ctx_menu.entryconfigure("Tạm dừng", state="normal" if can_pause else "disabled")
         try:
             self.ctx_menu.tk_popup(event.x_root, event.y_root)
         finally:
