@@ -1383,7 +1383,7 @@ class StreamSnifferApp:
         # Col 5: Status Pill
         col5 = tk.Frame(row, bg=base_bg, padx=10)
         col5.grid(row=0, column=5, sticky="ew")
-        status_pill = tk.Label(col5, text="● Đang chờ", fg=TEXT_SECONDARY, bg=BG_GRAY_DARK, font=(FONT_FAMILY, 8, "bold"), padx=9, pady=3)
+        status_pill = tk.Label(col5, text="● Đang chờ", fg=TEXT_SECONDARY, bg=COLOR_GRAY_DARK, font=(FONT_FAMILY, 8, "bold"), padx=9, pady=3)
         status_pill.pack(anchor="center")
 
         sep = tk.Frame(self.rows_inner, bg=BG_BORDER, height=1)
@@ -1468,10 +1468,10 @@ class StreamSnifferApp:
             "downloading": (dl_label, COLOR_BLUE, COLOR_BLUE_DARK),
             "paused": ("● Tạm dừng", COLOR_AMBER, COLOR_AMBER_DARK),
             "error": ("● Lỗi", COLOR_RED, COLOR_RED_DARK),
-            "queued": ("● Đang chờ", TEXT_SECONDARY, BG_GRAY_DARK),
-            "cancelled": ("● Đã huỷ", TEXT_MUTED, BG_GRAY_DARK),
+            "queued": ("● Đang chờ", TEXT_SECONDARY, COLOR_GRAY_DARK),
+            "cancelled": ("● Đã huỷ", TEXT_MUTED, COLOR_GRAY_DARK),
         }
-        p_txt, p_fg, p_bg = pill_map.get(item.status, ("● Đang chờ", TEXT_SECONDARY, BG_GRAY_DARK))
+        p_txt, p_fg, p_bg = pill_map.get(item.status, ("● Đang chờ", TEXT_SECONDARY, COLOR_GRAY_DARK))
         w["status_pill"].configure(text=p_txt, fg=p_fg, bg=p_bg)
 
     def _select_item(self, item_id: str):
@@ -1514,7 +1514,7 @@ class StreamSnifferApp:
     def _refresh_detail_panel(self):
         item = self._find_item(self.selected_id) if self.selected_id else None
         if not item:
-            self.det_badge.configure(text="FILE", fg=TEXT_MUTED, bg=BG_GRAY_DARK)
+            self.det_badge.configure(text="FILE", fg=TEXT_MUTED, bg=COLOR_GRAY_DARK)
             self.det_title.configure(text="Chưa chọn tệp nào")
             self.det_url.configure(text="Chọn một tệp ở danh sách trên hoặc bấm '+ Thêm link mới'", fg=TEXT_MUTED)
             self.det_pct_lbl.configure(text="0%")
