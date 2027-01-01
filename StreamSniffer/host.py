@@ -1,0 +1,156 @@
+import json
+import os
+import struct
+import subprocess
+import sys
+
+if sys.platform == "win32":
+    import msvcrt
+    msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
+    msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+
+
+def load_config():
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {
+            "iload_dir": r"C:\Program Files\iLoad",
+            "iload_exe": "",
+            "iload_args_template": ["{url}"],
+            "output_dir": "~/Downloads/StreamSniffer",
+            "threads": 24,
+            "ffmpeg_path": "ffmpeg",
+            "n_m3u8dl_re_path": "N_m3u8DL-RE",
+        }
+
+
+def find_iload_exe(cfg):
+    explicit = cfg.get("iload_exe", "").strip()
+    if explicit and os.path.isfile(explicit):
+        return explicit
+
+    iload_dir = cfg.get("iload_dir", r"C:\Program Files\iLoad")
+    if os.path.isdir(iload_dir):
+        # Prefer iLoad.exe or the first non-uninstaller .exe
+        candidates = []
+        for name in os.listdir(iload_dir):
+            lower = name.lower()
+            if lower.endswith(".exe") and "unins" not in lower and "update" not in lower:
+                full = os.path.join(iload_dir, name)
+                if lower == "iload.exe":
+                    return full
+                candidates.append(full)
+        if candidates:
+            return candidates[0]
+    return None
+
+
+def read_message():
+    raw_len = sys.stdin.buffer.read(4)
+    if not raw_len or len(raw_len) < 4:
+        return None
+    msg_len = struct.unpack("<I", raw_len)[0]
+    raw_msg = sys.stdin.buffer.read(msg_len)
+    if not raw_msg:
+        return None
+    return json.loads(raw_msg.decode("utf-8"))
+
+
+def send_message(obj):
+    encoded = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    sys.stdout.buffer.write(struct.pack("<I", len(encoded)))
+    sys.stdout.buffer.write(encoded)
+    sys.stdout.buffer.flush()
+
+
+def spawn_detached(cmd):
+    kwargs = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(cmd, cwd=BASE_DIR, **kwargs)
+
+
+def handle_download(msg, cfg):
+    url = msg.get("url", "").strip()
+    filename = msg.get("filename", "video").strip() or "video"
+    stream_type = (msg.get("streamType") or "HTTP").upper()
+    mode = (msg.get("mode") or "auto").lower()
+    headers = msg.get("headers") or {}
+
+    if not url:
+        return {"ok": False, "error": "URL trống"}
+
+    iload_exe = find_iload_exe(cfg)
+
+    # Mode "iload" OR direct HTTP stream when iLoad is available
+    if mode == "iload" or (mode == "auto" and stream_type == "HTTP" and iload_exe):
+        if not iload_exe:
+            return {
+                "ok": False,
+                "error": f"Không tìm thấy file .exe trong {cfg.get('iload_dir')}",
+            }
+        bridge_script = os.path.join(BASE_DIR, "iload_bridge.py")
+        payload_b64 = json.dumps(
+            {"url": url, "filename": filename, "headers": headers}, ensure_ascii=False
+        )
+        spawn_detached([sys.executable, bridge_script, payload_b64])
+        return {
+            "ok": True,
+            "message": f"Đã gửi sang iLoad ({os.path.basename(iload_exe)})!",
+        }
+
+    # HLS / M3U8 -> High-speed multi-threaded downloader
+    hls_script = os.path.join(BASE_DIR, "hls_downloader.py")
+    job_file = os.path.join(BASE_DIR, f"job_{os.getpid()}.json")
+    with open(job_file, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "url": url,
+                "filename": filename,
+                "headers": headers,
+                "streamType": stream_type,
+            },
+            f,
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    spawn_detached([sys.executable, hls_script, job_file])
+    return {
+        "ok": True,
+        "message": f"Đang tải M3U8 đa luồng ({cfg.get('threads', 24)} luồng)...",
+    }
+
+
+def main():
+    cfg = load_config()
+    while True:
+        msg = read_message()
+        if msg is None:
+            break
+        action = msg.get("action")
+        if action == "ping":
+            iload_exe = find_iload_exe(cfg)
+            send_message(
+                {
+                    "ok": True,
+                    "iload_found": bool(iload_exe),
+                    "iload_path": iload_exe or "",
+                }
+            )
+        elif action == "download":
+            res = handle_download(msg, cfg)
+            send_message(res)
+        else:
+            send_message({"ok": False, "error": f"Unknown action: {action}"})
+
+
+if __name__ == "__main__":
+    main()
