@@ -12,6 +12,7 @@ from tkinter import filedialog, messagebox, ttk
 sys.dont_write_bytecode = True
 
 from download_engine import (
+    format_duration,
     get_output_dir,
     load_config,
     run_download_job,
@@ -25,18 +26,22 @@ HISTORY_FILE = os.path.join(BASE_DIR, "history.json")
 DEFAULT_PORT = 47831
 
 
+def make_text_bar(pct):
+    filled = int(round(max(0.0, min(100.0, pct)) / 10.0))
+    return f"[{'█' * filled}{'░' * (10 - filled)}] {pct:5.1f}%"
+
+
 class StreamSnifferGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("StreamSniffer Downloader (24x HLS & HTTP)")
-        self.root.geometry("900x560")
-        self.root.minsize(760, 440)
+        self.root.geometry("940x620")
+        self.root.minsize(780, 500)
         self.root.configure(bg="#14181f")
 
         self.cfg = load_config()
         self.ui_queue = queue.Queue()
-        self.jobs = {}  # item_id -> dict
-        self.history = []
+        self.jobs = {}
 
         self._setup_styles()
         self._build_ui()
@@ -46,7 +51,6 @@ class StreamSnifferGUI:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(100, self._poll_queue)
 
-        # Support passing a job file via argv at startup
         if len(sys.argv) >= 2 and os.path.isfile(sys.argv[1]):
             try:
                 with open(sys.argv[1], "r", encoding="utf-8") as f:
@@ -86,7 +90,7 @@ class StreamSnifferGUI:
         )
 
     def _build_ui(self):
-        # Top: Paste URL bar (FDownload style)
+        # Top: Paste URL bar
         top_frame = tk.Frame(self.root, bg="#1b2029", padx=12, pady=10)
         top_frame.pack(fill=tk.X)
 
@@ -175,11 +179,42 @@ class StreamSnifferGUI:
 
         tk.Label(
             cfg_frame,
-            text="Luồng:",
+            text="Chất lượng:",
             bg="#14181f",
             fg="#94a3b8",
             font=("Segoe UI", 9),
         ).pack(side=tk.LEFT, padx=(6, 4))
+
+        self._quality_map = {
+            "Tốt nhất (4K/2K)": 0,
+            "Tối đa 2K (1440p)": 1440,
+            "Tối đa 1080p": 1080,
+            "Tối đa 720p": 720,
+            "Tối đa 480p": 480,
+        }
+        cur_mh = int(self.cfg.get("max_height", 0))
+        cur_q_label = next(
+            (k for k, v in self._quality_map.items() if v == cur_mh),
+            "Tốt nhất (4K/2K)",
+        )
+        self.quality_var = tk.StringVar(value=cur_q_label)
+        quality_cb = ttk.Combobox(
+            cfg_frame,
+            textvariable=self.quality_var,
+            values=list(self._quality_map.keys()),
+            width=16,
+            state="readonly",
+        )
+        quality_cb.pack(side=tk.LEFT, padx=(0, 8))
+        quality_cb.bind("<<ComboboxSelected>>", lambda _e: self._save_ui_settings())
+
+        tk.Label(
+            cfg_frame,
+            text="Luồng:",
+            bg="#14181f",
+            fg="#94a3b8",
+            font=("Segoe UI", 9),
+        ).pack(side=tk.LEFT, padx=(4, 4))
 
         self.threads_var = tk.StringVar(value=str(self.cfg.get("threads", 24)))
         threads_cb = ttk.Combobox(
@@ -218,9 +253,9 @@ class StreamSnifferGUI:
         self.tree.heading("speed", text="Tốc độ")
         self.tree.heading("detail", text="Dung lượng / Chi tiết")
 
-        self.tree.column("name", width=310, anchor="w")
-        self.tree.column("status", width=115, anchor="center")
-        self.tree.column("progress", width=80, anchor="center")
+        self.tree.column("name", width=290, anchor="w")
+        self.tree.column("status", width=110, anchor="center")
+        self.tree.column("progress", width=145, anchor="center")
         self.tree.column("speed", width=95, anchor="center")
         self.tree.column("detail", width=240, anchor="w")
 
@@ -230,6 +265,102 @@ class StreamSnifferGUI:
         vsb.pack(side=tk.RIGHT, fill=tk.Y)
 
         self.tree.bind("<Double-1>", lambda _e: self._open_selected_file())
+        self.tree.bind("<<TreeviewSelect>>", lambda _e: self._refresh_idm_panel())
+
+        # IDM-Style Live Progress Panel
+        idm_frame = tk.Frame(
+            self.root,
+            bg="#191f28",
+            padx=14,
+            pady=10,
+            highlightbackground="#2d3748",
+            highlightthickness=1,
+        )
+        idm_frame.pack(fill=tk.X, padx=12, pady=(8, 4))
+
+        idm_top = tk.Frame(idm_frame, bg="#191f28")
+        idm_top.pack(fill=tk.X)
+
+        self.idm_title_var = tk.StringVar(value="Chưa có tác vụ nào đang chọn")
+        tk.Label(
+            idm_top,
+            textvariable=self.idm_title_var,
+            bg="#191f28",
+            fg="#f1f5f9",
+            font=("Segoe UI", 10, "bold"),
+            anchor="w",
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        self.idm_status_var = tk.StringVar(value="")
+        tk.Label(
+            idm_top,
+            textvariable=self.idm_status_var,
+            bg="#191f28",
+            fg="#38bdf8",
+            font=("Segoe UI", 9, "bold"),
+            anchor="e",
+        ).pack(side=tk.RIGHT)
+
+        # Graphical IDM Progress Bar Canvas
+        self.pbar_canvas = tk.Canvas(
+            idm_frame,
+            height=24,
+            bg="#0d1117",
+            highlightthickness=1,
+            highlightbackground="#334155",
+        )
+        self.pbar_canvas.pack(fill=tk.X, pady=(7, 7))
+        self.pbar_canvas.bind("<Configure>", lambda _e: self._draw_progress_bar())
+        self._bar_pct = 0.0
+        self._bar_color = "#06b6d4"
+
+        # Real-time IDM stats row
+        idm_stats = tk.Frame(idm_frame, bg="#191f28")
+        idm_stats.pack(fill=tk.X)
+
+        self.idm_speed_var = tk.StringVar(value="Tốc độ: 0.0 MB/s")
+        self.idm_size_var = tk.StringVar(value="Đã tải: 0.0 MB")
+        self.idm_eta_var = tk.StringVar(value="Còn lại: --:--")
+        self.idm_detail_var = tk.StringVar(value="")
+
+        tk.Label(
+            idm_stats,
+            textvariable=self.idm_speed_var,
+            bg="#191f28",
+            fg="#22d3ee",
+            font=("Segoe UI", 9, "bold"),
+            width=20,
+            anchor="w",
+        ).pack(side=tk.LEFT)
+
+        tk.Label(
+            idm_stats,
+            textvariable=self.idm_size_var,
+            bg="#191f28",
+            fg="#cbd5e1",
+            font=("Segoe UI", 9),
+            width=18,
+            anchor="w",
+        ).pack(side=tk.LEFT)
+
+        tk.Label(
+            idm_stats,
+            textvariable=self.idm_eta_var,
+            bg="#191f28",
+            fg="#fbbf24",
+            font=("Segoe UI", 9),
+            width=16,
+            anchor="w",
+        ).pack(side=tk.LEFT)
+
+        tk.Label(
+            idm_stats,
+            textvariable=self.idm_detail_var,
+            bg="#191f28",
+            fg="#94a3b8",
+            font=("Segoe UI", 9),
+            anchor="e",
+        ).pack(side=tk.RIGHT, fill=tk.X, expand=True)
 
         # Bottom action buttons
         bot_frame = tk.Frame(self.root, bg="#1b2029", padx=12, pady=10)
@@ -266,8 +397,66 @@ class StreamSnifferGUI:
             anchor="e",
         ).pack(side=tk.RIGHT, fill=tk.X, expand=True)
 
+    def _draw_progress_bar(self):
+        c = self.pbar_canvas
+        c.delete("all")
+        w = max(c.winfo_width(), 10)
+        h = max(c.winfo_height(), 20)
+        pct = max(0.0, min(100.0, self._bar_pct))
+        fill_w = int((w - 2) * (pct / 100.0))
+        if fill_w > 0:
+            c.create_rectangle(1, 1, 1 + fill_w, h - 1, fill=self._bar_color, width=0)
+        c.create_text(
+            w // 2,
+            h // 2,
+            text=f"{pct:.1f}%",
+            fill="#ffffff",
+            font=("Segoe UI", 9, "bold"),
+        )
+
+    def _refresh_idm_panel(self):
+        _, rec = self._get_selected_rec()
+        if not rec:
+            self.idm_title_var.set("Chưa có tác vụ nào đang chọn")
+            self.idm_status_var.set("")
+            self.idm_speed_var.set("Tốc độ: 0.0 MB/s")
+            self.idm_size_var.set("Đã tải: 0.0 MB")
+            self.idm_eta_var.set("Còn lại: --:--")
+            self.idm_detail_var.set("")
+            self._bar_pct = 0.0
+            self._bar_color = "#06b6d4"
+            self._draw_progress_bar()
+            return
+
+        self.idm_title_var.set(f"{rec['filename']}.mp4")
+        self.idm_status_var.set(rec.get("status_label", rec.get("status", "")))
+        speed = rec.get("speed_mb", 0.0)
+        dl_mb = rec.get("downloaded_mb", 0.0)
+        eta = rec.get("eta_sec")
+        pct = rec.get("pct", 0.0)
+
+        self.idm_speed_var.set(f"Tốc độ: {speed:.2f} MB/s" if speed > 0 else "Tốc độ: -")
+        self.idm_size_var.set(f"Đã tải: {dl_mb:.1f} MB")
+        if eta is not None and eta > 0 and rec.get("status") == "running":
+            self.idm_eta_var.set(f"Còn lại: {format_duration(eta)}")
+        elif rec.get("status") == "done":
+            self.idm_eta_var.set("Còn lại: 00:00")
+        else:
+            self.idm_eta_var.set("Còn lại: --:--")
+        self.idm_detail_var.set(rec.get("detail", ""))
+
+        self._bar_pct = pct
+        if rec.get("status") == "done":
+            self._bar_color = "#10b981"
+        elif rec.get("status") == "error":
+            self._bar_color = "#ef4444"
+        else:
+            self._bar_color = "#06b6d4"
+        self._draw_progress_bar()
+
     def _save_ui_settings(self):
         self.cfg["auto_open"] = bool(self.auto_open_var.get())
+        self.cfg["max_height"] = self._quality_map.get(self.quality_var.get(), 0)
         try:
             self.cfg["threads"] = int(self.threads_var.get())
         except ValueError:
@@ -312,9 +501,8 @@ class StreamSnifferGUI:
             "",
             0,
             iid=item_id,
-            values=(f"{filename}.mp4{sub_tag}", "Đang chờ...", "0.0%", "-", "Đang khởi tạo"),
+            values=(f"{filename}.mp4{sub_tag}", "Đang chờ...", make_text_bar(0.0), "-", "Đang khởi tạo"),
         )
-        self.tree.selection_set(item_id)
 
         rec = {
             "id": item_id,
@@ -322,9 +510,17 @@ class StreamSnifferGUI:
             "filename": filename,
             "out_file": os.path.join(get_output_dir(self.cfg), f"{filename}.mp4"),
             "status": "running",
+            "status_label": "Đang khởi tạo",
+            "pct": 0.0,
+            "downloaded_mb": 0.0,
+            "speed_mb": 0.0,
+            "eta_sec": None,
+            "detail": "Đang kết nối...",
             "cancel_event": cancel_event,
         }
         self.jobs[item_id] = rec
+        self.tree.selection_set(item_id)
+        self._refresh_idm_panel()
         self.footer_var.set(f"Đang tải: {filename}.mp4")
 
         t = threading.Thread(target=self._worker, args=(item_id,), daemon=True)
@@ -334,24 +530,12 @@ class StreamSnifferGUI:
         rec = self.jobs[item_id]
         job = dict(rec["job"])
         job["threads"] = int(self.cfg.get("threads", 24))
+        job.setdefault("max_height", int(self.cfg.get("max_height", 0)))
         cancel_event = rec["cancel_event"]
 
-        last_push = [0.0]
-
-        def on_progress(pct, downloaded_mb, speed_mb, detail, status):
-            now = time.time()
-            if pct < 99.0 and (now - last_push[0]) < 0.25:
-                return
-            last_push[0] = now
+        def on_progress(pct, downloaded_mb, speed_mb, detail, status, eta_sec=None):
             self.ui_queue.put(
-                (
-                    "progress",
-                    item_id,
-                    status,
-                    f"{pct:5.1f}%",
-                    f"{speed_mb:4.1f} MB/s" if speed_mb > 0 else "-",
-                    detail,
-                )
+                ("progress", item_id, status, pct, downloaded_mb, speed_mb, detail, eta_sec)
             )
 
         try:
@@ -361,12 +545,15 @@ class StreamSnifferGUI:
             size_mb = os.path.getsize(out_file) / (1024 * 1024) if os.path.exists(out_file) else 0
             sub_info = f" + {len(saved_subs)} sub" if saved_subs else ""
             self.ui_queue.put(
-                ("done", item_id, out_file, f"{size_mb:.1f} MB{sub_info}")
+                ("done", item_id, out_file, size_mb, f"{size_mb:.1f} MB{sub_info}")
             )
         except Exception as e:
             self.ui_queue.put(("error", item_id, str(e)))
 
     def _poll_queue(self):
+        selected_iid, _ = self._get_selected_rec()
+        need_panel_refresh = False
+
         try:
             while True:
                 msg = self.ui_queue.get_nowait()
@@ -377,23 +564,44 @@ class StreamSnifferGUI:
                 elif kind == "focus":
                     self._bring_to_front()
                 elif kind == "progress":
-                    _, item_id, status, pct_s, speed_s, detail = msg
+                    _, item_id, status, pct, dl_mb, speed_mb, detail, eta_sec = msg
+                    rec = self.jobs.get(item_id)
+                    if rec:
+                        rec["status_label"] = status
+                        rec["pct"] = pct
+                        rec["downloaded_mb"] = dl_mb
+                        rec["speed_mb"] = speed_mb
+                        rec["detail"] = detail
+                        rec["eta_sec"] = eta_sec
                     if self.tree.exists(item_id):
                         vals = list(self.tree.item(item_id, "values"))
-                        vals[1], vals[2], vals[3], vals[4] = status, pct_s, speed_s, detail
+                        vals[1] = status
+                        vals[2] = make_text_bar(pct)
+                        vals[3] = f"{speed_mb:5.2f} MB/s" if speed_mb > 0 else "-"
+                        vals[4] = detail
                         self.tree.item(item_id, values=vals)
+                    if item_id == selected_iid:
+                        need_panel_refresh = True
                 elif kind == "done":
-                    _, item_id, out_file, detail = msg
+                    _, item_id, out_file, size_mb, detail = msg
                     rec = self.jobs.get(item_id)
                     if rec:
                         rec["status"] = "done"
+                        rec["status_label"] = "Hoàn tất"
+                        rec["pct"] = 100.0
+                        rec["downloaded_mb"] = size_mb
+                        rec["speed_mb"] = 0.0
+                        rec["eta_sec"] = 0
+                        rec["detail"] = detail
                         rec["out_file"] = out_file
                     if self.tree.exists(item_id):
                         vals = list(self.tree.item(item_id, "values"))
-                        vals[1], vals[2], vals[3], vals[4] = "Hoàn tất", "100%", "-", detail
+                        vals[1], vals[2], vals[3], vals[4] = "Hoàn tất", make_text_bar(100.0), "-", detail
                         self.tree.item(item_id, values=vals)
                     self.footer_var.set(f"Hoàn tất: {os.path.basename(out_file)}")
                     self._save_history()
+                    if item_id == selected_iid:
+                        need_panel_refresh = True
                     if self.auto_open_var.get() and os.path.isfile(out_file):
                         self._open_path(out_file)
                 elif kind == "error":
@@ -401,14 +609,22 @@ class StreamSnifferGUI:
                     rec = self.jobs.get(item_id)
                     if rec:
                         rec["status"] = "error"
+                        rec["status_label"] = "Lỗi"
+                        rec["speed_mb"] = 0.0
+                        rec["detail"] = err
                     if self.tree.exists(item_id):
                         vals = list(self.tree.item(item_id, "values"))
                         vals[1], vals[3], vals[4] = "Lỗi", "-", err[:70]
                         self.tree.item(item_id, values=vals)
                     self.footer_var.set(f"Lỗi: {err[:80]}")
                     self._save_history()
+                    if item_id == selected_iid:
+                        need_panel_refresh = True
         except queue.Empty:
             pass
+
+        if need_panel_refresh:
+            self._refresh_idm_panel()
         self.root.after(100, self._poll_queue)
 
     def _bring_to_front(self):
@@ -478,6 +694,7 @@ class StreamSnifferGUI:
             self.tree.delete(iid)
         self.jobs.pop(iid, None)
         self._save_history()
+        self._refresh_idm_panel()
 
     def _clear_finished(self):
         for iid in list(self.tree.get_children()):
@@ -486,6 +703,7 @@ class StreamSnifferGUI:
                 self.tree.delete(iid)
                 self.jobs.pop(iid, None)
         self._save_history()
+        self._refresh_idm_panel()
 
     def _load_history(self):
         if not os.path.isfile(HISTORY_FILE):
@@ -503,7 +721,7 @@ class StreamSnifferGUI:
                     "",
                     tk.END,
                     iid=iid,
-                    values=(os.path.basename(out_file), "Hoàn tất", "100%", "-", f"{size_mb:.1f} MB"),
+                    values=(os.path.basename(out_file), "Hoàn tất", make_text_bar(100.0), "-", f"{size_mb:.1f} MB"),
                 )
                 self.jobs[iid] = {
                     "id": iid,
@@ -511,6 +729,12 @@ class StreamSnifferGUI:
                     "filename": os.path.splitext(os.path.basename(out_file))[0],
                     "out_file": out_file,
                     "status": "done",
+                    "status_label": "Hoàn tất",
+                    "pct": 100.0,
+                    "downloaded_mb": size_mb,
+                    "speed_mb": 0.0,
+                    "eta_sec": 0,
+                    "detail": f"{size_mb:.1f} MB",
                     "cancel_event": threading.Event(),
                 }
         except Exception:

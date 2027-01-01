@@ -20,7 +20,7 @@ def main():
     cfg = load_config()
     auto_open = bool(cfg.get("auto_open", True))
 
-    def on_progress(pct, downloaded_mb, speed_mb, detail, status):
+    def on_progress(pct, downloaded_mb, speed_mb, detail, status, eta_sec=None):
         print(f"\r[{status}] {pct:5.1f}% | {speed_mb:5.2f} MB/s | {detail}   ", end="", flush=True)
 
     try:

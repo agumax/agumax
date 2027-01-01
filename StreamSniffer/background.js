@@ -109,11 +109,11 @@ function parseM3U8(text, baseUrl) {
             const resolution = resMatch ? resMatch[1] : "";
             const height = resolution ? parseInt(resolution.split("x")[1], 10) : 0;
             const bandwidth = bwMatch ? parseInt(bwMatch[1], 10) : 0;
-            const label = height
-              ? `${height}p`
-              : bandwidth
-              ? `${Math.round(bandwidth / 1000)}kbps`
-              : "Auto";
+            let label = "Auto";
+            if (height >= 2160) label = `4K (${height}p)`;
+            else if (height >= 1440) label = `2K (${height}p)`;
+            else if (height > 0) label = `${height}p`;
+            else if (bandwidth > 0) label = `${Math.round(bandwidth / 1000)}kbps`;
             const audioUrl =
               audioGrpMatch && audioByGroup.has(audioGrpMatch[1])
                 ? audioByGroup.get(audioGrpMatch[1])

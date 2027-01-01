@@ -129,18 +129,28 @@ function renderStreams(streams, subtitles = []) {
       badges.appendChild(durBadge);
     }
 
-    const sizeStr = formatBytes(stream.estimatedBytes || stream.contentLength);
-    if (sizeStr) {
-      const sizeBadge = document.createElement("span");
-      sizeBadge.className = "badge badge-dur";
-      sizeBadge.textContent = stream.estimatedBytes ? `~${sizeStr}` : sizeStr;
-      badges.appendChild(sizeBadge);
-    } else if (stream.segmentCount > 0) {
-      const segBadge = document.createElement("span");
-      segBadge.className = "badge badge-dur";
-      segBadge.textContent = `${stream.segmentCount} đoạn`;
-      badges.appendChild(segBadge);
-    }
+    const sizeBadge = document.createElement("span");
+    sizeBadge.className = "badge badge-dur";
+    const updateSizeBadge = (variant) => {
+      let bytes = 0;
+      if (variant && variant.bandwidth && stream.durationSec > 0) {
+        bytes = Math.round((variant.bandwidth * stream.durationSec) / 8);
+      } else {
+        bytes = stream.estimatedBytes || stream.contentLength || 0;
+      }
+      const s = formatBytes(bytes);
+      if (s) {
+        sizeBadge.textContent = variant || stream.estimatedBytes ? `~${s}` : s;
+        sizeBadge.style.display = "";
+      } else if (stream.segmentCount > 0) {
+        sizeBadge.textContent = `${stream.segmentCount} đoạn`;
+        sizeBadge.style.display = "";
+      } else {
+        sizeBadge.style.display = "none";
+      }
+    };
+    updateSizeBadge(stream.variants && stream.variants[0]);
+    badges.appendChild(sizeBadge);
 
     if (stream.hasEncryption) {
       const aesBadge = document.createElement("span");
@@ -216,9 +226,21 @@ function renderStreams(streams, subtitles = []) {
         const v = stream.variants[i];
         const opt = document.createElement("option");
         opt.value = String(i);
-        opt.textContent = v.resolution ? `${v.label} (${v.resolution})` : v.label;
+        let extra = "";
+        if (v.bandwidth && stream.durationSec > 0) {
+          extra = ` · ~${formatBytes(Math.round((v.bandwidth * stream.durationSec) / 8))}`;
+        } else if (v.bandwidth) {
+          extra = ` · ${(v.bandwidth / 1000000).toFixed(1)}Mbps`;
+        } else if (v.resolution) {
+          extra = ` (${v.resolution})`;
+        }
+        opt.textContent = `${v.label}${extra}`;
         qualitySelect.appendChild(opt);
       }
+      qualitySelect.addEventListener("change", () => {
+        const idx = parseInt(qualitySelect.value, 10);
+        updateSizeBadge(stream.variants[idx]);
+      });
       controls.appendChild(qualitySelect);
     }
 
