@@ -53,7 +53,7 @@ if "%FFMPEG_OK%"=="1" (
 )
 
 :: 3. Copy duong dan thu muc StreamSniffer vao Clipboard
-set /p="%EXT_DIR%" <nul | clip
+<nul set /p="%EXT_DIR%"| clip
 echo [4/4] Da copy duong dan thu muc vao Clipboard: %EXT_DIR%
 echo.
 
@@ -74,14 +74,14 @@ echo.
 
 if defined CHROME_EXE (
     echo - Dang mo Chrome voi StreamSniffer...
-    start "" "%CHROME_EXE%" --load-extension="%EXT_DIR%" "chrome://extensions"
+    start "" "!CHROME_EXE!" --load-extension="%EXT_DIR%" "chrome://extensions"
 ) else (
     echo - Khong tim thay Chrome.exe tu dong.
 )
 
 if defined COCCOC_EXE (
     echo - Dang mo Coc Coc voi StreamSniffer...
-    start "" "%COCCOC_EXE%" --load-extension="%EXT_DIR%" "coccoc://extensions"
+    start "" "!COCCOC_EXE!" --load-extension="%EXT_DIR%" "coccoc://extensions"
 ) else (
     echo - Khong tim thay Coc Coc browser.exe tu dong.
 )

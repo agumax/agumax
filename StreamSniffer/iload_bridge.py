@@ -10,6 +10,8 @@ import time
 import urllib.parse
 import urllib.request
 
+sys.dont_write_bytecode = True
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 
@@ -152,7 +154,9 @@ def main():
     # If iLoad CLI template doesn't pass headers, use a local 127.0.0.1 proxy that injects headers
     if headers and not uses_header_placeholders:
         server, port, state, lock = start_header_proxy(target_url, headers)
-        safe_slug = urllib.parse.quote(f"{filename}.mp4")
+        ext = os.path.splitext(filename)[1] or os.path.splitext(urllib.parse.urlparse(target_url).path)[1] or ".mp4"
+        slug_name = filename if filename.lower().endswith(ext.lower()) else f"{filename}{ext}"
+        safe_slug = urllib.parse.quote(slug_name)
         pass_url = f"http://127.0.0.1:{port}/{safe_slug}"
         print(f"[iLoad Proxy] http://127.0.0.1:{port}/{safe_slug} -> {target_url[:70]}...")
 

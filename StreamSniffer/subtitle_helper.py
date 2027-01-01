@@ -1,12 +1,33 @@
+import gzip
 import re
+import sys
 import urllib.parse
 import urllib.request
+import zlib
+
+sys.dont_write_bytecode = True
+
+DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 
 def _fetch_text(url, headers, timeout=20):
-    req = urllib.request.Request(url, headers=headers or {})
+    req_headers = dict(headers or {})
+    req_headers.setdefault("Accept-Encoding", "gzip, deflate")
+    req_headers.setdefault("User-Agent", DEFAULT_UA)
+    req = urllib.request.Request(url, headers=req_headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read()
+        enc = (resp.headers.get("Content-Encoding") or "").lower()
+        if "gzip" in enc:
+            raw = gzip.decompress(raw)
+        elif "deflate" in enc:
+            try:
+                raw = zlib.decompress(raw)
+            except zlib.error:
+                raw = zlib.decompress(raw, -zlib.MAX_WBITS)
     return raw.decode("utf-8", errors="replace")
 
 

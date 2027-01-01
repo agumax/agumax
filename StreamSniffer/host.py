@@ -114,6 +114,10 @@ def _send_to_running_gui(payload):
             sock.recv(1024)
         return True
     except Exception:
+        try:
+            os.remove(PORT_FILE)
+        except Exception:
+            pass
         return False
 
 
@@ -200,6 +204,7 @@ def handle_download(msg, cfg):
             job = {
                 "url": url,
                 "audioUrl": msg.get("audioUrl", "").strip(),
+                "pageUrl": msg.get("pageUrl", "").strip(),
                 "filename": filename,
                 "headers": headers,
                 "streamType": stream_type,
@@ -357,7 +362,7 @@ def main():
                                 "name": name,
                                 "size": st.st_size,
                                 "mtime": st.st_mtime,
-                                "partial": name.endswith(".downloading.mp4"),
+                                "partial": ".downloading." in name,
                             }
                         )
                 files.sort(key=lambda x: x["mtime"], reverse=True)
