@@ -3,7 +3,7 @@ setlocal EnableDelayedExpansion
 cd /d "%~dp0"
 
 echo ==================================================
-echo   StreamSniffer Pro - 1-Click Setup (Chrome & Coc Coc)
+echo   StreamSniffer Pro - 1-Click Setup (Chrome / Coc Coc)
 echo ==================================================
 echo.
 
@@ -31,29 +31,29 @@ reg add "HKCU\Software\Google\Chrome\NativeMessagingHosts\com.agumax.streamsniff
 reg add "HKCU\Software\CocCoc\Browser\NativeMessagingHosts\com.agumax.streamsniffer" /ve /t REG_SZ /d "%MANIFEST_OUT%" /f >nul
 reg add "HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.agumax.streamsniffer" /ve /t REG_SZ /d "%MANIFEST_OUT%" /f >nul
 
-echo [1/4] Da dang ky Native Host cho Chrome, Coc Coc & Edge (ID: %EXT_ID%)
+echo [1/4] Da dang ky Native Host cho Chrome, Coc Coc, Edge - ID: %EXT_ID%
 
 :: 2. Kiem tra Python & FFmpeg
 where python >nul 2>&1
 if %errorlevel%==0 (
     echo [2/4] Python: OK
 ) else (
-    echo [2/4] CANH BAO: Chua thay Python tren PATH! Hay cai Python 3 (chon Add to PATH).
+    echo [2/4] CANH BAO: Chua thay Python tren PATH. Hay cai Python 3 va chon Add to PATH.
 )
 
 where ffmpeg >nul 2>&1
 if %errorlevel%==0 (
     echo [3/4] FFmpeg: OK
 ) else (
-    echo [3/4] LUU Y: Chua thay FFmpeg tren PATH (co FFmpeg se ghep .mp4 chuan).
+    echo [3/4] LUU Y: Chua thay FFmpeg tren PATH - co FFmpeg se ghep .mp4 chuan.
 )
 
 :: 3. Copy duong dan thu muc StreamSniffer vao Clipboard
-echo | set /p="%EXT_DIR%" | clip
+set /p="%EXT_DIR%" <nul | clip
 echo [4/4] Da copy duong dan thu muc vao Clipboard: %EXT_DIR%
 echo.
 
-:: 4. Tim Chrome va Coc Coc de mo san voi --load-extension (va mo trang extensions)
+:: 4. Tim Chrome va Coc Coc de mo san voi --load-extension
 set "CHROME_EXE="
 if exist "%ProgramFiles%\Google\Chrome\Application\chrome.exe" set "CHROME_EXE=%ProgramFiles%\Google\Chrome\Application\chrome.exe"
 if exist "%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe" set "CHROME_EXE=%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"
@@ -64,9 +64,8 @@ if exist "%LocalAppData%\CocCoc\Browser\Application\browser.exe" set "COCCOC_EXE
 if exist "%ProgramFiles%\CocCoc\Browser\Application\browser.exe" set "COCCOC_EXE=%ProgramFiles%\CocCoc\Browser\Application\browser.exe"
 if exist "%ProgramFiles(x86)%\CocCoc\Browser\Application\browser.exe" set "COCCOC_EXE=%ProgramFiles(x86)%\CocCoc\Browser\Application\browser.exe"
 
-echo Luu y bao mat cua Chromium: Chrome/Coc Coc khong cho phep script ben ngoai tu bam nut
-echo "Developer mode" hay cai extension vinh vien vao profile dang chay.
-echo Script se khoi chay trinh duyet voi --load-extension va mo san trang Extensions.
+echo Luu y: Chrome/Coc Coc khong cho script ngoai tu bat Developer mode ngam.
+echo Script se mo trinh duyet voi --load-extension va mo san trang Extensions.
 echo.
 
 if defined CHROME_EXE (
@@ -85,7 +84,7 @@ if defined COCCOC_EXE (
 
 echo.
 echo [MEO] Neu trinh duyet dang mo san nen --load-extension chua nap:
-echo   1. Bat "Developer mode" (Che do nha phat trien) o goc phai.
-echo   2. Bam "Load unpacked" -> nhan Ctrl+V (da copy san duong dan) -> Enter!
+echo   1. Bat Developer mode o goc phai.
+echo   2. Bam Load unpacked - nhan Ctrl+V - Enter.
 echo.
 pause
