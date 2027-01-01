@@ -35,10 +35,10 @@ def make_text_bar(pct):
 class StreamSnifferGUI:
     def __init__(self, root):
         self.root = root
-        self.root.title("StreamSniffer Downloader (24x HLS & HTTP)")
+        self.root.title("StreamSniffer")
         self.root.geometry("940x620")
         self.root.minsize(780, 500)
-        self.root.configure(bg="#14181f")
+        self.root.configure(bg="#0b0d12")
 
         self.cfg = load_config()
         cleanup_stale_temp_dirs(get_output_dir(self.cfg))
@@ -71,36 +71,36 @@ class StreamSnifferGUI:
 
         style.configure(
             "Treeview",
-            background="#1b2029",
-            foreground="#e6edf3",
-            fieldbackground="#1b2029",
+            background="#161922",
+            foreground="#f2f4f8",
+            fieldbackground="#161922",
             borderwidth=0,
-            rowheight=30,
+            rowheight=32,
             font=("Segoe UI", 10),
         )
         style.configure(
             "Treeview.Heading",
-            background="#232934",
-            foreground="#94a3b8",
+            background="#1f2430",
+            foreground="#8e96a6",
             relief="flat",
             font=("Segoe UI", 9, "bold"),
         )
         style.map(
             "Treeview",
-            background=[("selected", "#0e7490")],
+            background=[("selected", "#1e3a6d")],
             foreground=[("selected", "#ffffff")],
         )
 
     def _build_ui(self):
         # Top: Paste URL bar
-        top_frame = tk.Frame(self.root, bg="#1b2029", padx=12, pady=10)
-        top_frame.pack(fill=tk.X)
+        top_frame = tk.Frame(self.root, bg="#161922", padx=14, pady=12)
+        top_frame.pack(fill=tk.X, padx=12, pady=(12, 6))
 
         tk.Label(
             top_frame,
-            text="Link URL (.m3u8 / .mp4):",
-            bg="#1b2029",
-            fg="#94a3b8",
+            text="Link URL",
+            bg="#161922",
+            fg="#8e96a6",
             font=("Segoe UI", 9, "bold"),
         ).pack(side=tk.LEFT, padx=(0, 8))
 
@@ -108,84 +108,84 @@ class StreamSnifferGUI:
         self.url_entry = tk.Entry(
             top_frame,
             textvariable=self.url_var,
-            bg="#0f1318",
-            fg="#e6edf3",
-            insertbackground="#38bdf8",
+            bg="#1f2430",
+            fg="#f2f4f8",
+            insertbackground="#2d7bff",
             relief=tk.FLAT,
             font=("Segoe UI", 10),
         )
-        self.url_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=5, padx=(0, 8))
+        self.url_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=6, padx=(0, 8))
         self.url_entry.bind("<Return>", lambda _e: self._on_manual_add())
 
         tk.Label(
             top_frame,
-            text="Tên file:",
-            bg="#1b2029",
-            fg="#94a3b8",
+            text="Tên file",
+            bg="#161922",
+            fg="#8e96a6",
             font=("Segoe UI", 9),
-        ).pack(side=tk.LEFT, padx=(0, 5))
+        ).pack(side=tk.LEFT, padx=(0, 6))
 
         self.name_var = tk.StringVar()
         self.name_entry = tk.Entry(
             top_frame,
             textvariable=self.name_var,
             width=22,
-            bg="#0f1318",
-            fg="#e6edf3",
-            insertbackground="#38bdf8",
+            bg="#1f2430",
+            fg="#f2f4f8",
+            insertbackground="#2d7bff",
             relief=tk.FLAT,
             font=("Segoe UI", 10),
         )
-        self.name_entry.pack(side=tk.LEFT, ipady=5, padx=(0, 8))
+        self.name_entry.pack(side=tk.LEFT, ipady=6, padx=(0, 10))
 
         tk.Button(
             top_frame,
-            text="⬇ Tải ngay",
+            text="⬇ Tải xuống",
             command=self._on_manual_add,
-            bg="#06b6d4",
-            fg="#06202a",
-            activebackground="#22d3ee",
+            bg="#2d7bff",
+            fg="#ffffff",
+            activebackground="#4289ff",
             relief=tk.FLAT,
             font=("Segoe UI", 9, "bold"),
-            padx=14,
-            pady=5,
+            padx=16,
+            pady=6,
             cursor="hand2",
         ).pack(side=tk.LEFT)
 
         # Settings bar
-        cfg_frame = tk.Frame(self.root, bg="#14181f", padx=12, pady=8)
+        cfg_frame = tk.Frame(self.root, bg="#0b0d12", padx=14, pady=6)
         cfg_frame.pack(fill=tk.X)
 
         self.path_var = tk.StringVar(value=f"Lưu tại: {get_output_dir(self.cfg)}")
         tk.Label(
             cfg_frame,
             textvariable=self.path_var,
-            bg="#14181f",
-            fg="#cbd5e1",
+            bg="#0b0d12",
+            fg="#8e96a6",
             font=("Segoe UI", 9),
             anchor="w",
         ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         tk.Button(
             cfg_frame,
-            text="📁 Đổi thư mục",
+            text="Đổi thư mục",
             command=self._choose_folder,
-            bg="#262d38",
-            fg="#38bdf8",
+            bg="#1f2430",
+            fg="#6ea8ff",
             relief=tk.FLAT,
             font=("Segoe UI", 9, "bold"),
             padx=10,
             pady=3,
             cursor="hand2",
-        ).pack(side=tk.LEFT, padx=(8, 6))
+        ).pack(side=tk.LEFT, padx=(8, 8))
 
         tk.Label(
             cfg_frame,
             text="Chất lượng:",
-            bg="#14181f",
-            fg="#94a3b8",
+            bg="#0b0d12",
+            fg="#8e96a6",
             font=("Segoe UI", 9),
-        ).pack(side=tk.LEFT, padx=(6, 4))
+        ).pack(side=tk.LEFT, padx=(4, 4))
 
         self._quality_map = {
             "Tốt nhất (4K/2K)": 0,
@@ -213,8 +213,8 @@ class StreamSnifferGUI:
         tk.Label(
             cfg_frame,
             text="Luồng:",
-            bg="#14181f",
-            fg="#94a3b8",
+            bg="#0b0d12",
+            fg="#8e96a6",
             font=("Segoe UI", 9),
         ).pack(side=tk.LEFT, padx=(4, 4))
 
@@ -235,16 +235,16 @@ class StreamSnifferGUI:
             text="Tự mở khi xong",
             variable=self.auto_open_var,
             command=self._save_ui_settings,
-            bg="#14181f",
+            bg="#0b0d12",
             fg="#cbd5e1",
-            selectcolor="#0f1318",
-            activebackground="#14181f",
+            selectcolor="#1f2430",
+            activebackground="#0b0d12",
             activeforeground="#ffffff",
             font=("Segoe UI", 9),
         ).pack(side=tk.LEFT)
 
         # Download table
-        table_frame = tk.Frame(self.root, bg="#14181f", padx=12)
+        table_frame = tk.Frame(self.root, bg="#0b0d12", padx=12)
         table_frame.pack(fill=tk.BOTH, expand=True)
 
         cols = ("name", "status", "progress", "speed", "detail")
@@ -272,23 +272,23 @@ class StreamSnifferGUI:
         # IDM-Style Live Progress Panel
         idm_frame = tk.Frame(
             self.root,
-            bg="#191f28",
+            bg="#161922",
             padx=14,
             pady=10,
-            highlightbackground="#2d3748",
+            highlightbackground="#242936",
             highlightthickness=1,
         )
-        idm_frame.pack(fill=tk.X, padx=12, pady=(8, 4))
+        idm_frame.pack(fill=tk.X, padx=12, pady=(8, 6))
 
-        idm_top = tk.Frame(idm_frame, bg="#191f28")
+        idm_top = tk.Frame(idm_frame, bg="#161922")
         idm_top.pack(fill=tk.X)
 
         self.idm_title_var = tk.StringVar(value="Chưa có tác vụ nào đang chọn")
         tk.Label(
             idm_top,
             textvariable=self.idm_title_var,
-            bg="#191f28",
-            fg="#f1f5f9",
+            bg="#161922",
+            fg="#f2f4f8",
             font=("Segoe UI", 10, "bold"),
             anchor="w",
         ).pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -297,8 +297,8 @@ class StreamSnifferGUI:
         tk.Label(
             idm_top,
             textvariable=self.idm_status_var,
-            bg="#191f28",
-            fg="#38bdf8",
+            bg="#161922",
+            fg="#6ea8ff",
             font=("Segoe UI", 9, "bold"),
             anchor="e",
         ).pack(side=tk.RIGHT)
@@ -306,18 +306,17 @@ class StreamSnifferGUI:
         # Graphical IDM Progress Bar Canvas
         self.pbar_canvas = tk.Canvas(
             idm_frame,
-            height=24,
-            bg="#0d1117",
-            highlightthickness=1,
-            highlightbackground="#334155",
+            height=22,
+            bg="#1f2430",
+            highlightthickness=0,
         )
-        self.pbar_canvas.pack(fill=tk.X, pady=(7, 7))
+        self.pbar_canvas.pack(fill=tk.X, pady=(8, 8))
         self.pbar_canvas.bind("<Configure>", lambda _e: self._draw_progress_bar())
         self._bar_pct = 0.0
-        self._bar_color = "#06b6d4"
+        self._bar_color = "#2d7bff"
 
         # Real-time IDM stats row
-        idm_stats = tk.Frame(idm_frame, bg="#191f28")
+        idm_stats = tk.Frame(idm_frame, bg="#161922")
         idm_stats.pack(fill=tk.X)
 
         self.idm_speed_var = tk.StringVar(value="Tốc độ: 0.0 MB/s")
@@ -328,8 +327,8 @@ class StreamSnifferGUI:
         tk.Label(
             idm_stats,
             textvariable=self.idm_speed_var,
-            bg="#191f28",
-            fg="#22d3ee",
+            bg="#161922",
+            fg="#6ea8ff",
             font=("Segoe UI", 9, "bold"),
             width=20,
             anchor="w",
@@ -338,7 +337,7 @@ class StreamSnifferGUI:
         tk.Label(
             idm_stats,
             textvariable=self.idm_size_var,
-            bg="#191f28",
+            bg="#161922",
             fg="#cbd5e1",
             font=("Segoe UI", 9),
             width=18,
@@ -348,7 +347,7 @@ class StreamSnifferGUI:
         tk.Label(
             idm_stats,
             textvariable=self.idm_eta_var,
-            bg="#191f28",
+            bg="#161922",
             fg="#fbbf24",
             font=("Segoe UI", 9),
             width=16,
@@ -358,36 +357,36 @@ class StreamSnifferGUI:
         tk.Label(
             idm_stats,
             textvariable=self.idm_detail_var,
-            bg="#191f28",
-            fg="#94a3b8",
+            bg="#161922",
+            fg="#8e96a6",
             font=("Segoe UI", 9),
             anchor="e",
         ).pack(side=tk.RIGHT, fill=tk.X, expand=True)
 
         # Bottom action buttons
-        bot_frame = tk.Frame(self.root, bg="#1b2029", padx=12, pady=10)
+        bot_frame = tk.Frame(self.root, bg="#0b0d12", padx=12, pady=10)
         bot_frame.pack(fill=tk.X)
 
         self.pause_btn = tk.Button(
             bot_frame,
             text="⏸ Tạm dừng",
             command=self._toggle_pause_resume,
-            bg="#0284c7",
+            bg="#2d7bff",
             fg="#ffffff",
             relief=tk.FLAT,
             font=("Segoe UI", 9, "bold"),
-            padx=11,
+            padx=12,
             pady=5,
             cursor="hand2",
         )
         self.pause_btn.pack(side=tk.LEFT, padx=(0, 8))
 
         btn_specs = [
-            ("▶ Mở phim", self._open_selected_file, "#10b981", "#03261b"),
-            ("📂 Mở thư mục", self._open_selected_folder, "#262d38", "#e2e8f0"),
-            ("⏹ Hủy tải", self._cancel_selected, "#f59e0b", "#2a1602"),
-            ("🗑️ Xóa file", self._delete_selected, "#ef4444", "#ffffff"),
-            ("🧹 Dọn danh sách", self._clear_finished, "#262d38", "#94a3b8"),
+            ("▶ Mở phim", self._open_selected_file, "#22c55e", "#042611"),
+            ("Mở thư mục", self._open_selected_folder, "#1f2430", "#e2e8f0"),
+            ("Hủy", self._cancel_selected, "#f59e0b", "#2a1602"),
+            ("Xóa", self._delete_selected, "#ef4444", "#ffffff"),
+            ("Dọn danh sách", self._clear_finished, "#1f2430", "#8e96a6"),
         ]
         for text, cmd, bg, fg in btn_specs:
             tk.Button(
@@ -398,17 +397,17 @@ class StreamSnifferGUI:
                 fg=fg,
                 relief=tk.FLAT,
                 font=("Segoe UI", 9, "bold"),
-                padx=11,
+                padx=12,
                 pady=5,
                 cursor="hand2",
             ).pack(side=tk.LEFT, padx=(0, 8))
 
-        self.footer_var = tk.StringVar(value="Sẵn sàng nhận link từ Chrome / Cốc Cốc hoặc dán trực tiếp ở trên.")
+        self.footer_var = tk.StringVar(value="Sẵn sàng nhận link từ trình duyệt hoặc dán trực tiếp ở trên.")
         tk.Label(
             bot_frame,
             textvariable=self.footer_var,
-            bg="#1b2029",
-            fg="#94a3b8",
+            bg="#0b0d12",
+            fg="#8e96a6",
             font=("Segoe UI", 9),
             anchor="e",
         ).pack(side=tk.RIGHT, fill=tk.X, expand=True)
@@ -419,9 +418,9 @@ class StreamSnifferGUI:
         w = max(c.winfo_width(), 10)
         h = max(c.winfo_height(), 20)
         pct = max(0.0, min(100.0, self._bar_pct))
-        fill_w = int((w - 2) * (pct / 100.0))
+        fill_w = int(w * (pct / 100.0))
         if fill_w > 0:
-            c.create_rectangle(1, 1, 1 + fill_w, h - 1, fill=self._bar_color, width=0)
+            c.create_rectangle(0, 0, fill_w, h, fill=self._bar_color, width=0)
         c.create_text(
             w // 2,
             h // 2,
@@ -432,11 +431,11 @@ class StreamSnifferGUI:
 
     def _sync_pause_button(self, rec):
         if rec and rec.get("status") == "running" and rec["pause_event"].is_set():
-            self.pause_btn.config(text="▶ Tiếp tục", bg="#10b981", fg="#03261b")
+            self.pause_btn.config(text="▶ Tiếp tục", bg="#22c55e", fg="#042611")
         elif rec and rec.get("status") == "error" and rec.get("job", {}).get("url"):
-            self.pause_btn.config(text="🔄 Tải lại", bg="#10b981", fg="#03261b")
+            self.pause_btn.config(text="🔄 Tải lại", bg="#22c55e", fg="#042611")
         else:
-            self.pause_btn.config(text="⏸ Tạm dừng", bg="#0284c7", fg="#ffffff")
+            self.pause_btn.config(text="⏸ Tạm dừng", bg="#2d7bff", fg="#ffffff")
 
     def _refresh_idm_panel(self):
         _, rec = self._get_selected_rec()
@@ -449,7 +448,7 @@ class StreamSnifferGUI:
             self.idm_eta_var.set("Còn lại: --:--")
             self.idm_detail_var.set("")
             self._bar_pct = 0.0
-            self._bar_color = "#06b6d4"
+            self._bar_color = "#2d7bff"
             self._draw_progress_bar()
             return
 
@@ -473,13 +472,13 @@ class StreamSnifferGUI:
 
         self._bar_pct = pct
         if rec.get("status") == "done":
-            self._bar_color = "#10b981"
+            self._bar_color = "#22c55e"
         elif rec.get("status") == "error":
             self._bar_color = "#ef4444"
         elif is_paused:
             self._bar_color = "#f59e0b"
         else:
-            self._bar_color = "#06b6d4"
+            self._bar_color = "#2d7bff"
         self._draw_progress_bar()
 
     def _save_ui_settings(self):

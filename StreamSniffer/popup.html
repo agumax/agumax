@@ -3,48 +3,69 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>StreamSniffer Pro</title>
+  <title>StreamSniffer</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
-  <header class="header">
+  <header class="topbar">
     <div class="brand">
-      <span class="brand-dot"></span>
-      <span class="brand-title">StreamSniffer</span>
+      <span id="hostDot" class="status-dot checking" title="Đang kiểm tra cầu nối..."></span>
+      <span class="brand-name">StreamSniffer</span>
     </div>
-    <div class="header-actions">
-      <span id="hostStatus" class="status-pill status-checking" title="Trạng thái cầu nối Windows">
-        Checking...
-      </span>
-      <button id="openGuiBtn" class="icon-btn" title="Mở giao diện App Download">🖥 App</button>
-      <button id="openFolderBtn" class="icon-btn" title="Mở thư mục lưu file">📂</button>
-      <button id="downloadsTabBtn" class="icon-btn" title="Quản lý file đã tải (xem / xóa)">📁 Đã tải</button>
-      <button id="clearBtn" class="icon-btn" title="Xóa danh sách bắt được">🗑️</button>
+
+    <div class="topbar-right">
+      <div class="segmented" role="tablist">
+        <button id="tabStreamsBtn" class="seg-btn active" type="button">Phim</button>
+        <button id="tabDownloadsBtn" class="seg-btn" type="button">Đã tải</button>
+      </div>
+
+      <button id="openGuiBtn" class="circle-btn" type="button" title="Mở App Download">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="4" width="18" height="12" rx="2.5"></rect>
+          <path d="M8 20h8M12 16v4"></path>
+        </svg>
+      </button>
+
+      <button id="openFolderBtn" class="circle-btn" type="button" title="Mở thư mục lưu">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
+        </svg>
+      </button>
+
+      <button id="clearBtn" class="circle-btn" type="button" title="Xóa danh sách tab này">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 6h18M8 6V4h8v2m-9 0v13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V6"></path>
+        </svg>
+      </button>
     </div>
   </header>
 
-  <section class="toolbar">
-    <div class="save-path-wrap" title="Thư mục lưu file hiện tại">
-      <span class="save-lbl">Lưu tại:</span>
-      <span id="savePathText" class="save-path">...</span>
-      <button id="chooseFolderBtn" class="mini-btn" title="Chọn thư mục lưu file">Đổi...</button>
-    </div>
-    <label class="auto-open-wrap" title="Tự động mở file video khi tải & nối xong">
+  <section class="pref-bar">
+    <button id="chooseFolderBtn" class="path-pill" type="button" title="Nhấn để đổi thư mục lưu">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M20 19a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h5a2 2 0 0 1 2 2z"></path>
+      </svg>
+      <span id="savePathText" class="path-text">Downloads\StreamSniffer</span>
+      <span class="path-edit">Đổi</span>
+    </button>
+
+    <label class="toggle-wrap" title="Tự động mở phim sau khi tải xong">
+      <span class="toggle-lbl">Tự mở</span>
       <input type="checkbox" id="autoOpenChk" checked />
-      <span>Tự mở</span>
+      <span class="toggle-track"><span class="toggle-thumb"></span></span>
     </label>
   </section>
 
-  <main id="streamList" class="stream-list">
+  <main id="streamList" class="scroll-area">
     <div class="empty-state">
-      Chưa bắt được stream nào ở tab này.<br />
-      Hãy bấm Play video trên trang web rồi mở lại.
+      <div class="empty-title">Chưa có luồng video</div>
+      <div class="empty-sub">Phát video trên trang web rồi mở lại tiện ích</div>
     </div>
   </main>
 
-  <main id="downloadsView" class="stream-list hidden"></main>
+  <main id="downloadsView" class="scroll-area hidden"></main>
 
-  <footer id="toast" class="toast hidden"></footer>
+  <div id="toast" class="toast hidden"></div>
 
   <script src="popup.js"></script>
 </body>
