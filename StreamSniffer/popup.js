@@ -4,6 +4,9 @@ const hostStatusEl = document.getElementById("hostStatus");
 const openFolderBtn = document.getElementById("openFolderBtn");
 const downloadsTabBtn = document.getElementById("downloadsTabBtn");
 const clearBtn = document.getElementById("clearBtn");
+const savePathTextEl = document.getElementById("savePathText");
+const chooseFolderBtn = document.getElementById("chooseFolderBtn");
+const autoOpenChk = document.getElementById("autoOpenChk");
 const toastEl = document.getElementById("toast");
 
 let currentTabId = null;
@@ -21,7 +24,7 @@ function showToast(message, isError = false) {
 }
 
 function formatBytes(bytes) {
-  if (!bytes || bytes <= 0) return "0 B";
+  if (!bytes || bytes <= 0) return "";
   const units = ["B", "KB", "MB", "GB"];
   let i = 0;
   let val = bytes;
@@ -51,9 +54,9 @@ function buildFfmpegCommand(url, headers, filename) {
     .join("\\r\\n");
   const safeName = (filename || "video").replace(/"/g, "");
   if (headerLines) {
-    return `ffmpeg -headers "${headerLines}\\r\\n" -i "${url}" -c copy "${safeName}.mp4"`;
+    return `ffmpeg -headers "${headerLines}\\r\\n" -i "${url}" -c copy -movflags +faststart "${safeName}.mp4"`;
   }
-  return `ffmpeg -i "${url}" -c copy "${safeName}.mp4"`;
+  return `ffmpeg -i "${url}" -c copy -movflags +faststart "${safeName}.mp4"`;
 }
 
 async function checkNativeHost() {
@@ -62,10 +65,18 @@ async function checkNativeHost() {
     hostStatusEl.textContent = "Bridge OK";
     hostStatusEl.className = "status-pill status-ok";
     hostStatusEl.title = `Kết nối thành công${res.iload_found ? " (iLoad OK)" : ""}`;
+    if (res.output_dir) {
+      savePathTextEl.textContent = res.output_dir;
+      savePathTextEl.title = res.output_dir;
+    }
+    if (typeof res.auto_open === "boolean") {
+      autoOpenChk.checked = res.auto_open;
+    }
   } else {
     hostStatusEl.textContent = "Chưa cài Bridge";
     hostStatusEl.className = "status-pill status-err";
     hostStatusEl.title = (res && res.error) || "Chưa cài đặt Native Host trên Windows";
+    savePathTextEl.textContent = "Chưa kết nối Bridge";
   }
 }
 
@@ -117,10 +128,23 @@ function renderStreams(streams, subtitles = []) {
       badges.appendChild(durBadge);
     }
 
+    const sizeStr = formatBytes(stream.estimatedBytes || stream.contentLength);
+    if (sizeStr) {
+      const sizeBadge = document.createElement("span");
+      sizeBadge.className = "badge badge-dur";
+      sizeBadge.textContent = stream.estimatedBytes ? `~${sizeStr}` : sizeStr;
+      badges.appendChild(sizeBadge);
+    } else if (stream.segmentCount > 0) {
+      const segBadge = document.createElement("span");
+      segBadge.className = "badge badge-dur";
+      segBadge.textContent = `${stream.segmentCount} đoạn`;
+      badges.appendChild(segBadge);
+    }
+
     if (stream.hasEncryption) {
       const aesBadge = document.createElement("span");
       aesBadge.className = "badge badge-aes";
-      aesBadge.textContent = "AES-128";
+      aesBadge.textContent = "AES";
       badges.appendChild(aesBadge);
     }
 
@@ -187,22 +211,35 @@ function renderStreams(streams, subtitles = []) {
     if (Array.isArray(stream.variants) && stream.variants.length > 0) {
       qualitySelect = document.createElement("select");
       qualitySelect.className = "quality-select";
-      for (const v of stream.variants) {
+      for (let i = 0; i < stream.variants.length; i++) {
+        const v = stream.variants[i];
         const opt = document.createElement("option");
-        opt.value = v.url;
+        opt.value = String(i);
         opt.textContent = v.resolution ? `${v.label} (${v.resolution})` : v.label;
         qualitySelect.appendChild(opt);
       }
       controls.appendChild(qualitySelect);
     }
 
-    const getSelectedUrl = () =>
-      qualitySelect ? qualitySelect.value : stream.url;
+    const getSelectedVariant = () => {
+      if (!qualitySelect || !stream.variants) return null;
+      const idx = parseInt(qualitySelect.value, 10);
+      return stream.variants[idx] || null;
+    };
+
+    const getSelectedUrl = () => {
+      const v = getSelectedVariant();
+      return v ? v.url : stream.url;
+    };
+
+    const getSelectedAudioUrl = () => {
+      const v = getSelectedVariant();
+      return (v && v.audioUrl) || "";
+    };
 
     const getSelectedLabel = () => {
-      if (!qualitySelect) return "";
-      const opt = qualitySelect.options[qualitySelect.selectedIndex];
-      return opt ? opt.textContent.split(" ")[0] : "";
+      const v = getSelectedVariant();
+      return v ? v.label : "";
     };
 
     const getSelectedSubtitles = () => {
@@ -212,11 +249,14 @@ function renderStreams(streams, subtitles = []) {
       return [sortedSubs[idx]];
     };
 
+    // Single concise Download button: downloads full movie + audio + .srt + auto-mux + auto-open
     const downloadBtn = document.createElement("button");
     downloadBtn.className = "btn-primary";
-    downloadBtn.textContent = sortedSubs.length > 0 ? "⬇ Download + Sub" : "⬇ Download";
+    downloadBtn.textContent = "⬇ Download";
+    downloadBtn.title = "Tải trọn bộ video + phụ đề .srt, tự nối thành .mp4 và mở lên";
     downloadBtn.addEventListener("click", async () => {
       const targetUrl = getSelectedUrl();
+      const audioUrl = getSelectedAudioUrl();
       const qLabel = getSelectedLabel();
       const finalName = qLabel ? `${stream.title}_${qLabel}` : stream.title;
       const chosenSubs = getSelectedSubtitles();
@@ -224,43 +264,19 @@ function renderStreams(streams, subtitles = []) {
         action: "DOWNLOAD_STREAM",
         mode: "auto",
         url: targetUrl,
+        audioUrl,
         filename: finalName,
         streamType: stream.streamType,
         headers: stream.headers || {},
         subtitles: chosenSubs
       });
       if (res && res.ok) {
-        showToast(res.message || "Đã bắt đầu tải tốc độ cao!");
+        showToast(res.message || "Đang tải trọn bộ tốc độ cao!");
       } else {
         showToast(
           `Lỗi Bridge: ${(res && res.error) || "Hãy chạy 1_Click_Setup.bat"}`,
           true
         );
-      }
-    });
-
-    const iloadBtn = document.createElement("button");
-    iloadBtn.className = "btn-secondary";
-    iloadBtn.textContent = "iLoad";
-    iloadBtn.title = "Gửi sang C:\\Program Files\\iLoad (HTTP qua proxy kèm Headers; M3U8 tự chuyển HLS 24x)";
-    iloadBtn.addEventListener("click", async () => {
-      const targetUrl = getSelectedUrl();
-      const qLabel = getSelectedLabel();
-      const finalName = qLabel ? `${stream.title}_${qLabel}` : stream.title;
-      const chosenSubs = getSelectedSubtitles();
-      const res = await chrome.runtime.sendMessage({
-        action: "DOWNLOAD_STREAM",
-        mode: "iload",
-        url: targetUrl,
-        filename: finalName,
-        streamType: stream.streamType,
-        headers: stream.headers || {},
-        subtitles: chosenSubs
-      });
-      if (res && res.ok) {
-        showToast(res.message || "Đã gửi URL sang iLoad!");
-      } else {
-        showToast((res && res.error) || "Không gọi được iLoad", true);
       }
     });
 
@@ -279,7 +295,6 @@ function renderStreams(streams, subtitles = []) {
     });
 
     controls.appendChild(downloadBtn);
-    controls.appendChild(iloadBtn);
     controls.appendChild(copyBtn);
 
     card.appendChild(top);
@@ -388,7 +403,7 @@ async function renderDownloadsView() {
 
     const sizeEl = document.createElement("span");
     sizeEl.className = "badge badge-dur";
-    sizeEl.textContent = formatBytes(f.size);
+    sizeEl.textContent = formatBytes(f.size) || "0 B";
 
     top.appendChild(titleEl);
     top.appendChild(sizeEl);
@@ -427,6 +442,31 @@ async function renderDownloadsView() {
     downloadsViewEl.appendChild(card);
   }
 }
+
+chooseFolderBtn.addEventListener("click", async () => {
+  showToast("Đang mở hộp thoại chọn thư mục...");
+  const res = await chrome.runtime.sendMessage({ action: "CHOOSE_FOLDER" });
+  if (res && res.ok && res.output_dir) {
+    savePathTextEl.textContent = res.output_dir;
+    savePathTextEl.title = res.output_dir;
+    showToast(`Đã đổi nơi lưu: ${res.output_dir}`);
+    if (showingDownloads) renderDownloadsView();
+  } else if (res && res.cancelled) {
+    showToast("Đã giữ nguyên thư mục hiện tại.");
+  } else {
+    showToast((res && res.error) || "Không mở được hộp thoại chọn thư mục", true);
+  }
+});
+
+autoOpenChk.addEventListener("change", async () => {
+  const res = await chrome.runtime.sendMessage({
+    action: "SET_SETTINGS",
+    auto_open: autoOpenChk.checked
+  });
+  if (res && res.ok) {
+    showToast(autoOpenChk.checked ? "Sẽ tự mở video khi tải xong" : "Đã tắt tự mở video");
+  }
+});
 
 openFolderBtn.addEventListener("click", async () => {
   const res = await chrome.runtime.sendMessage({ action: "OPEN_FOLDER" });

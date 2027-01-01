@@ -1,9 +1,8 @@
 const NATIVE_HOST_NAME = "com.agumax.streamsniffer";
 
-// Bounded caches in memory (persisted per-tab streams in chrome.storage.session)
 const requestHeadersByReqId = new Map();
 const requestHeadersByUrl = new Map();
-const MAX_HEADER_CACHE = 500;
+const MAX_HEADER_CACHE = 600;
 
 function trimMap(map, maxSize) {
   while (map.size > maxSize) {
@@ -59,26 +58,44 @@ function parseM3U8(text, baseUrl) {
   if (isMaster) {
     const variants = [];
     const embeddedSubtitles = [];
+    const audioByGroup = new Map();
+
+    // First pass: collect AUDIO and SUBTITLES tracks
+    for (const line of lines) {
+      if (!line.startsWith("#EXT-X-MEDIA:")) continue;
+      const uriMatch = line.match(/URI="([^"]+)"/i);
+      const groupMatch = line.match(/GROUP-ID="([^"]+)"/i);
+      const nameMatch = line.match(/NAME="([^"]+)"/i);
+      const langMatch = line.match(/LANGUAGE="([^"]+)"/i);
+      const isDefault = /DEFAULT=YES/i.test(line);
+
+      if (line.includes("TYPE=SUBTITLES") && uriMatch) {
+        try {
+          embeddedSubtitles.push({
+            url: new URL(uriMatch[1], baseUrl).href,
+            label: (nameMatch && nameMatch[1]) || (langMatch && langMatch[1]) || "Sub",
+            lang: (langMatch && langMatch[1]) || "",
+            format: "hls-sub"
+          });
+        } catch (_) {}
+      } else if (line.includes("TYPE=AUDIO") && uriMatch && groupMatch) {
+        try {
+          const gid = groupMatch[1];
+          const absAudio = new URL(uriMatch[1], baseUrl).href;
+          if (!audioByGroup.has(gid) || isDefault) {
+            audioByGroup.set(gid, absAudio);
+          }
+        } catch (_) {}
+      }
+    }
+
+    // Second pass: collect VIDEO variants and link audioUrl
     for (let i = 0; i < lines.length; i++) {
-      if (lines[i].startsWith("#EXT-X-MEDIA:") && lines[i].includes("TYPE=SUBTITLES")) {
-        const uriMatch = lines[i].match(/URI="([^"]+)"/i);
-        if (uriMatch) {
-          try {
-            const absSubUrl = new URL(uriMatch[1], baseUrl).href;
-            const nameMatch = lines[i].match(/NAME="([^"]+)"/i);
-            const langMatch = lines[i].match(/LANGUAGE="([^"]+)"/i);
-            embeddedSubtitles.push({
-              url: absSubUrl,
-              label: (nameMatch && nameMatch[1]) || (langMatch && langMatch[1]) || "Sub",
-              lang: (langMatch && langMatch[1]) || "",
-              format: "hls-sub"
-            });
-          } catch (_) {}
-        }
-      } else if (lines[i].startsWith("#EXT-X-STREAM-INF:")) {
+      if (lines[i].startsWith("#EXT-X-STREAM-INF:")) {
         const attrs = lines[i].slice("#EXT-X-STREAM-INF:".length);
         const resMatch = attrs.match(/RESOLUTION=(\d+x\d+)/i);
         const bwMatch = attrs.match(/BANDWIDTH=(\d+)/i);
+        const audioGrpMatch = attrs.match(/AUDIO="([^"]+)"/i);
         let uri = "";
         for (let j = i + 1; j < lines.length; j++) {
           if (lines[j] && !lines[j].startsWith("#")) {
@@ -97,19 +114,32 @@ function parseM3U8(text, baseUrl) {
               : bandwidth
               ? `${Math.round(bandwidth / 1000)}kbps`
               : "Auto";
+            const audioUrl =
+              audioGrpMatch && audioByGroup.has(audioGrpMatch[1])
+                ? audioByGroup.get(audioGrpMatch[1])
+                : "";
             variants.push({
               url: absUrl,
               resolution,
               height,
               bandwidth,
-              label
+              label,
+              audioUrl
             });
           } catch (_) {}
         }
       }
     }
+
     variants.sort((a, b) => (b.height || b.bandwidth) - (a.height || a.bandwidth));
-    return { kind: "master", variants, embeddedSubtitles, durationSec: 0, hasEncryption };
+    return {
+      kind: "master",
+      variants,
+      embeddedSubtitles,
+      durationSec: 0,
+      segmentCount: 0,
+      hasEncryption
+    };
   }
 
   // Media playlist
@@ -135,6 +165,17 @@ function parseM3U8(text, baseUrl) {
   };
 }
 
+function sortStreamsForDisplay(streams) {
+  return [...streams].sort((a, b) => {
+    const aIsMaster = a.streamType === "HLS" && a.variants && a.variants.length > 0 ? 1 : 0;
+    const bIsMaster = b.streamType === "HLS" && b.variants && b.variants.length > 0 ? 1 : 0;
+    if (aIsMaster !== bIsMaster) return bIsMaster - aIsMaster;
+    const durDiff = (b.durationSec || 0) - (a.durationSec || 0);
+    if (Math.abs(durDiff) > 5) return durDiff;
+    return (b.timestamp || 0) - (a.timestamp || 0);
+  });
+}
+
 async function getTabStreams(tabId) {
   const key = `tab_${tabId}`;
   const data = await chrome.storage.session.get(key);
@@ -143,8 +184,9 @@ async function getTabStreams(tabId) {
 
 async function saveTabStreams(tabId, streams) {
   const key = `tab_${tabId}`;
-  await chrome.storage.session.set({ [key]: streams });
-  const count = streams.length;
+  const sorted = sortStreamsForDisplay(streams);
+  await chrome.storage.session.set({ [key]: sorted });
+  const count = sorted.length;
   try {
     await chrome.action.setBadgeText({
       tabId,
@@ -160,25 +202,63 @@ async function saveTabStreams(tabId, streams) {
 async function upsertStream(tabId, streamInfo) {
   if (tabId < 0) return;
   const streams = await getTabStreams(tabId);
+
+  // If this is a Media playlist that belongs to an existing Master HLS variant, enrich the Master too
+  if (
+    (!streamInfo.variants || streamInfo.variants.length === 0) &&
+    streamInfo.durationSec > 0
+  ) {
+    for (const s of streams) {
+      if (
+        Array.isArray(s.variants) &&
+        s.variants.some((v) => v.url === streamInfo.url)
+      ) {
+        if (!s.durationSec || streamInfo.durationSec > s.durationSec) {
+          s.durationSec = streamInfo.durationSec;
+          s.durationText = streamInfo.durationText || formatDuration(streamInfo.durationSec);
+          s.segmentCount = streamInfo.segmentCount || s.segmentCount || 0;
+          const topBw = (s.variants[0] && s.variants[0].bandwidth) || 0;
+          if (topBw > 0) {
+            s.estimatedBytes = Math.round((topBw * s.durationSec) / 8);
+          }
+        }
+      }
+    }
+  }
+
   const existingIdx = streams.findIndex((s) => s.url === streamInfo.url);
 
   if (existingIdx >= 0) {
     const existing = streams[existingIdx];
+    const nextVariants =
+      streamInfo.variants && streamInfo.variants.length > 0
+        ? streamInfo.variants
+        : existing.variants || [];
+    const nextDur = streamInfo.durationSec || existing.durationSec || 0;
+    const topBw = (nextVariants[0] && nextVariants[0].bandwidth) || 0;
     streams[existingIdx] = {
       ...existing,
       ...streamInfo,
       headers: { ...(existing.headers || {}), ...(streamInfo.headers || {}) },
-      variants:
-        streamInfo.variants && streamInfo.variants.length > 0
-          ? streamInfo.variants
-          : existing.variants || [],
-      durationSec: streamInfo.durationSec || existing.durationSec || 0,
-      durationText: streamInfo.durationText || existing.durationText || ""
+      variants: nextVariants,
+      durationSec: nextDur,
+      durationText: streamInfo.durationText || existing.durationText || formatDuration(nextDur),
+      segmentCount: streamInfo.segmentCount || existing.segmentCount || 0,
+      estimatedBytes:
+        streamInfo.estimatedBytes ||
+        existing.estimatedBytes ||
+        (topBw > 0 && nextDur > 0 ? Math.round((topBw * nextDur) / 8) : 0)
     };
   } else {
+    const topBw =
+      streamInfo.variants && streamInfo.variants[0]
+        ? streamInfo.variants[0].bandwidth || 0
+        : 0;
+    const dur = streamInfo.durationSec || 0;
     streams.unshift({
       id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
       timestamp: Date.now(),
+      estimatedBytes: topBw > 0 && dur > 0 ? Math.round((topBw * dur) / 8) : 0,
       ...streamInfo
     });
     if (streams.length > 40) streams.length = 40;
@@ -247,6 +327,31 @@ function looksLikeSegmentUrl(url) {
   return /\.(ts|m4s|aac|key)$/i.test(clean);
 }
 
+async function enrichMasterDuration(tabId, masterEntry, parsedMaster, headers) {
+  if (!parsedMaster.variants || parsedMaster.variants.length === 0) return;
+  const topUrl = parsedMaster.variants[0].url;
+  try {
+    const resp = await fetch(topUrl, { credentials: "include" });
+    if (!resp.ok) return;
+    const text = await resp.text();
+    if (!text.trimStart().startsWith("#EXTM3U")) return;
+    const subParsed = parseM3U8(text, topUrl);
+    if (subParsed.durationSec > 0) {
+      const topBw = parsedMaster.variants[0].bandwidth || 0;
+      await upsertStream(tabId, {
+        ...masterEntry,
+        streamType: "HLS",
+        variants: parsedMaster.variants,
+        durationSec: subParsed.durationSec,
+        durationText: subParsed.durationText,
+        segmentCount: subParsed.segmentCount,
+        estimatedBytes: topBw > 0 ? Math.round((topBw * subParsed.durationSec) / 8) : 0,
+        hasEncryption: parsedMaster.hasEncryption || subParsed.hasEncryption
+      });
+    }
+  } catch (_) {}
+}
+
 // 1. Capture outgoing request headers
 chrome.webRequest.onBeforeSendHeaders.addListener(
   (details) => {
@@ -264,7 +369,7 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
   ["requestHeaders", "extraHeaders"]
 );
 
-// 2. Detect media streams on response headers
+// 2. Detect media streams & subtitles on response headers
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (details.tabId < 0) return;
@@ -330,29 +435,34 @@ chrome.webRequest.onHeadersReceived.addListener(
         variants: [],
         durationSec: 0,
         durationText: "",
+        segmentCount: 0,
         hasEncryption: false
       };
 
       await upsertStream(details.tabId, baseEntry);
 
-      // Enrich M3U8 metadata asynchronously
       if (isM3U8) {
         try {
-          const resp = await fetch(url);
+          const resp = await fetch(url, { credentials: "include" });
           if (resp.ok) {
             const text = await resp.text();
             if (text.trimStart().startsWith("#EXTM3U")) {
               const parsed = parseM3U8(text, url);
-              await upsertStream(details.tabId, {
+              const updatedEntry = {
                 ...baseEntry,
                 streamType: parsed.kind === "master" ? "HLS" : "M3U8",
                 variants: parsed.variants,
                 durationSec: parsed.durationSec,
                 durationText: parsed.durationText || "",
+                segmentCount: parsed.segmentCount || 0,
                 hasEncryption: parsed.hasEncryption
-              });
+              };
+              await upsertStream(details.tabId, updatedEntry);
               for (const sub of parsed.embeddedSubtitles || []) {
                 await upsertSubtitle(details.tabId, { ...sub, headers });
+              }
+              if (parsed.kind === "master") {
+                await enrichMasterDuration(details.tabId, updatedEntry, parsed, headers);
               }
             }
           }
@@ -409,7 +519,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const title = sanitizeFilename(msg.pageTitle || sender.tab.title || "video");
 
     (async () => {
-      await upsertStream(tabId, {
+      const entry = {
         url: msg.url,
         streamType: parsed.kind === "master" ? "HLS" : "M3U8",
         title,
@@ -420,10 +530,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         variants: parsed.variants,
         durationSec: parsed.durationSec,
         durationText: parsed.durationText || "",
+        segmentCount: parsed.segmentCount || 0,
         hasEncryption: parsed.hasEncryption
-      });
+      };
+      await upsertStream(tabId, entry);
       for (const sub of parsed.embeddedSubtitles || []) {
         await upsertSubtitle(tabId, { ...sub, headers });
+      }
+      if (parsed.kind === "master") {
+        enrichMasterDuration(tabId, entry, parsed, headers);
       }
       sendResponse({ ok: true });
     })();
@@ -437,6 +552,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     };
     upsertSubtitle(tabId, {
       url: msg.url,
+      label: msg.label || "",
       format: "vtt",
       headers
     }).then(() => sendResponse({ ok: true }));
@@ -468,6 +584,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       action: "download",
       mode: msg.mode || "auto",
       url: msg.url,
+      audioUrl: msg.audioUrl || "",
       filename: sanitizeFilename(msg.filename),
       streamType: msg.streamType || "HLS",
       headers: msg.headers || {},
@@ -498,6 +615,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.action === "OPEN_FOLDER") {
     sendNativeMessage({ action: "open_folder" }).then((res) => sendResponse(res));
+    return true;
+  }
+
+  if (msg.action === "CHOOSE_FOLDER") {
+    sendNativeMessage({ action: "choose_folder" }).then((res) => sendResponse(res));
+    return true;
+  }
+
+  if (msg.action === "SET_SETTINGS") {
+    sendNativeMessage({
+      action: "set_settings",
+      auto_open: msg.auto_open
+    }).then((res) => sendResponse(res));
     return true;
   }
 

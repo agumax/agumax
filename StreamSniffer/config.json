@@ -3,6 +3,7 @@
   "iload_exe": "",
   "iload_args_template": ["{url}"],
   "output_dir": "~/Downloads/StreamSniffer",
+  "auto_open": true,
   "threads": 24,
   "ffmpeg_path": "ffmpeg",
   "n_m3u8dl_re_path": "N_m3u8DL-RE"

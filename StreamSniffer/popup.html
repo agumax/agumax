@@ -18,9 +18,21 @@
       </span>
       <button id="openFolderBtn" class="icon-btn" title="Mở thư mục lưu file">📂</button>
       <button id="downloadsTabBtn" class="icon-btn" title="Quản lý file đã tải (xem / xóa)">📁 Đã tải</button>
-      <button id="clearBtn" class="icon-btn" title="Xóa toàn bộ danh sách bắt được">🗑️</button>
+      <button id="clearBtn" class="icon-btn" title="Xóa danh sách bắt được">🗑️</button>
     </div>
   </header>
+
+  <section class="toolbar">
+    <div class="save-path-wrap" title="Thư mục lưu file hiện tại">
+      <span class="save-lbl">Lưu tại:</span>
+      <span id="savePathText" class="save-path">...</span>
+      <button id="chooseFolderBtn" class="mini-btn" title="Chọn thư mục lưu file">Đổi...</button>
+    </div>
+    <label class="auto-open-wrap" title="Tự động mở file video khi tải & nối xong">
+      <input type="checkbox" id="autoOpenChk" checked />
+      <span>Tự mở</span>
+    </label>
+  </section>
 
   <main id="streamList" class="stream-list">
     <div class="empty-state">

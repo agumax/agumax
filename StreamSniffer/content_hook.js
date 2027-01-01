@@ -16,7 +16,7 @@
           __streamSniffer: true,
           type: isM3U8 ? "M3U8_SNIFFED" : "SUBTITLE_SNIFFED",
           url: new URL(url, window.location.href).href,
-          playlistText: isM3U8 ? bodyText.slice(0, 200000) : "",
+          playlistText: isM3U8 ? bodyText.slice(0, 2000000) : "",
           pageUrl: window.location.href,
           pageTitle: document.title || ""
         },

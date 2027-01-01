@@ -16,17 +16,25 @@ CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 def load_config():
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
+            cfg = json.load(f)
+            cfg.setdefault("auto_open", True)
+            return cfg
     except Exception:
         return {
             "iload_dir": r"C:\Program Files\iLoad",
             "iload_exe": "",
             "iload_args_template": ["{url}"],
             "output_dir": "~/Downloads/StreamSniffer",
+            "auto_open": True,
             "threads": 24,
             "ffmpeg_path": "ffmpeg",
             "n_m3u8dl_re_path": "N_m3u8DL-RE",
         }
+
+
+def save_config(cfg):
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
 
 
 def find_iload_exe(cfg):
@@ -147,6 +155,7 @@ def handle_download(msg, cfg):
         json.dump(
             {
                 "url": url,
+                "audioUrl": msg.get("audioUrl", "").strip(),
                 "filename": filename,
                 "headers": headers,
                 "streamType": stream_type,
@@ -162,11 +171,11 @@ def handle_download(msg, cfg):
     if mode == "iload" and is_hls:
         return {
             "ok": True,
-            "message": f"iLoad chỉ tải file đơn (M3U8 sẽ ra 200KB) -> Đã tự chuyển sang HLS {cfg.get('threads', 24)} luồng{sub_note}!",
+            "message": f"iLoad chỉ tải file đơn -> Tự chuyển HLS {cfg.get('threads', 24)} luồng{sub_note}!",
         }
     return {
         "ok": True,
-        "message": f"Đang tải M3U8 đa luồng ({cfg.get('threads', 24)} luồng){sub_note}...",
+        "message": f"Đang tải trọn bộ ({cfg.get('threads', 24)} luồng){sub_note}...",
     }
 
 
@@ -176,12 +185,37 @@ def _get_output_dir(cfg):
     return os.path.abspath(output_dir)
 
 
+def _pick_folder_windows(initial_dir):
+    if sys.platform != "win32":
+        return None
+    ps_script = (
+        "Add-Type -AssemblyName System.Windows.Forms; "
+        "$f = New-Object System.Windows.Forms.Form; $f.TopMost = $true; "
+        "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+        "$d.Description = 'Chon thu muc luu phim StreamSniffer'; "
+        "$d.SelectedPath = $env:SS_INIT_DIR; "
+        "if ($d.ShowDialog($f) -eq 'OK') { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $d.SelectedPath }"
+    )
+    env = dict(os.environ)
+    env["SS_INIT_DIR"] = initial_dir
+    res = subprocess.run(
+        ["powershell", "-NoProfile", "-STA", "-Command", ps_script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        timeout=120,
+    )
+    chosen = (res.stdout or "").strip()
+    return chosen if chosen and os.path.isdir(chosen) else None
+
+
 def main():
-    cfg = load_config()
     while True:
         msg = read_message()
         if msg is None:
             break
+        cfg = load_config()
         action = msg.get("action")
         if action == "ping":
             iload_exe = find_iload_exe(cfg)
@@ -191,6 +225,7 @@ def main():
                     "iload_found": bool(iload_exe),
                     "iload_path": iload_exe or "",
                     "output_dir": _get_output_dir(cfg),
+                    "auto_open": bool(cfg.get("auto_open", True)),
                 }
             )
         elif action == "download":
@@ -210,6 +245,22 @@ def main():
                 send_message({"ok": True, "message": f"Đã lưu {os.path.basename(saved[0])}!"})
             else:
                 send_message({"ok": False, "error": "Không tải được phụ đề"})
+        elif action == "choose_folder":
+            try:
+                chosen = _pick_folder_windows(_get_output_dir(cfg))
+                if chosen:
+                    cfg["output_dir"] = chosen
+                    save_config(cfg)
+                    send_message({"ok": True, "output_dir": chosen, "message": f"Đã đổi nơi lưu: {chosen}"})
+                else:
+                    send_message({"ok": False, "cancelled": True, "output_dir": _get_output_dir(cfg)})
+            except Exception as e:
+                send_message({"ok": False, "error": str(e)})
+        elif action == "set_settings":
+            if "auto_open" in msg and msg["auto_open"] is not None:
+                cfg["auto_open"] = bool(msg["auto_open"])
+            save_config(cfg)
+            send_message({"ok": True, "auto_open": bool(cfg.get("auto_open", True))})
         elif action == "open_folder":
             out_dir = _get_output_dir(cfg)
             try:
