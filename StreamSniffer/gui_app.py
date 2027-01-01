@@ -366,6 +366,20 @@ class StreamSnifferGUI:
         bot_frame = tk.Frame(self.root, bg="#1b2029", padx=12, pady=10)
         bot_frame.pack(fill=tk.X)
 
+        self.pause_btn = tk.Button(
+            bot_frame,
+            text="⏸ Tạm dừng",
+            command=self._toggle_pause_resume,
+            bg="#0284c7",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            font=("Segoe UI", 9, "bold"),
+            padx=11,
+            pady=5,
+            cursor="hand2",
+        )
+        self.pause_btn.pack(side=tk.LEFT, padx=(0, 8))
+
         btn_specs = [
             ("▶ Mở phim", self._open_selected_file, "#10b981", "#03261b"),
             ("📂 Mở thư mục", self._open_selected_folder, "#262d38", "#e2e8f0"),
@@ -414,8 +428,17 @@ class StreamSnifferGUI:
             font=("Segoe UI", 9, "bold"),
         )
 
+    def _sync_pause_button(self, rec):
+        if rec and rec.get("status") == "running" and rec["pause_event"].is_set():
+            self.pause_btn.config(text="▶ Tiếp tục", bg="#10b981", fg="#03261b")
+        elif rec and rec.get("status") == "error" and rec.get("job", {}).get("url"):
+            self.pause_btn.config(text="🔄 Tải lại", bg="#10b981", fg="#03261b")
+        else:
+            self.pause_btn.config(text="⏸ Tạm dừng", bg="#0284c7", fg="#ffffff")
+
     def _refresh_idm_panel(self):
         _, rec = self._get_selected_rec()
+        self._sync_pause_button(rec)
         if not rec:
             self.idm_title_var.set("Chưa có tác vụ nào đang chọn")
             self.idm_status_var.set("")
@@ -428,16 +451,17 @@ class StreamSnifferGUI:
             self._draw_progress_bar()
             return
 
+        is_paused = rec.get("status") == "running" and rec["pause_event"].is_set()
         self.idm_title_var.set(f"{rec['filename']}.mp4")
-        self.idm_status_var.set(rec.get("status_label", rec.get("status", "")))
-        speed = rec.get("speed_mb", 0.0)
+        self.idm_status_var.set("Tạm dừng" if is_paused else rec.get("status_label", rec.get("status", "")))
+        speed = 0.0 if is_paused else rec.get("speed_mb", 0.0)
         dl_mb = rec.get("downloaded_mb", 0.0)
         eta = rec.get("eta_sec")
         pct = rec.get("pct", 0.0)
 
         self.idm_speed_var.set(f"Tốc độ: {speed:.2f} MB/s" if speed > 0 else "Tốc độ: -")
         self.idm_size_var.set(f"Đã tải: {dl_mb:.1f} MB")
-        if eta is not None and eta > 0 and rec.get("status") == "running":
+        if not is_paused and eta is not None and eta > 0 and rec.get("status") == "running":
             self.idm_eta_var.set(f"Còn lại: {format_duration(eta)}")
         elif rec.get("status") == "done":
             self.idm_eta_var.set("Còn lại: 00:00")
@@ -450,6 +474,8 @@ class StreamSnifferGUI:
             self._bar_color = "#10b981"
         elif rec.get("status") == "error":
             self._bar_color = "#ef4444"
+        elif is_paused:
+            self._bar_color = "#f59e0b"
         else:
             self._bar_color = "#06b6d4"
         self._draw_progress_bar()
@@ -495,6 +521,7 @@ class StreamSnifferGUI:
         filename = sanitize_filename(job.get("filename", "video"))
         item_id = f"job_{int(time.time() * 1000)}_{len(self.jobs)}"
         cancel_event = threading.Event()
+        pause_event = threading.Event()
         sub_tag = " (+sub)" if job.get("subtitles") else ""
 
         self.tree.insert(
@@ -517,6 +544,7 @@ class StreamSnifferGUI:
             "eta_sec": None,
             "detail": "Đang kết nối...",
             "cancel_event": cancel_event,
+            "pause_event": pause_event,
         }
         self.jobs[item_id] = rec
         self.tree.selection_set(item_id)
@@ -532,6 +560,7 @@ class StreamSnifferGUI:
         job["threads"] = int(self.cfg.get("threads", 24))
         job.setdefault("max_height", int(self.cfg.get("max_height", 0)))
         cancel_event = rec["cancel_event"]
+        pause_event = rec["pause_event"]
 
         def on_progress(pct, downloaded_mb, speed_mb, detail, status, eta_sec=None):
             self.ui_queue.put(
@@ -540,7 +569,7 @@ class StreamSnifferGUI:
 
         try:
             out_file, saved_subs = run_download_job(
-                job, progress_cb=on_progress, cancel_event=cancel_event
+                job, progress_cb=on_progress, cancel_event=cancel_event, pause_event=pause_event
             )
             size_mb = os.path.getsize(out_file) / (1024 * 1024) if os.path.exists(out_file) else 0
             sub_info = f" + {len(saved_subs)} sub" if saved_subs else ""
@@ -567,17 +596,18 @@ class StreamSnifferGUI:
                     _, item_id, status, pct, dl_mb, speed_mb, detail, eta_sec = msg
                     rec = self.jobs.get(item_id)
                     if rec:
-                        rec["status_label"] = status
+                        is_paused = rec["pause_event"].is_set()
+                        rec["status_label"] = "Tạm dừng" if is_paused else status
                         rec["pct"] = pct
                         rec["downloaded_mb"] = dl_mb
-                        rec["speed_mb"] = speed_mb
+                        rec["speed_mb"] = 0.0 if is_paused else speed_mb
                         rec["detail"] = detail
-                        rec["eta_sec"] = eta_sec
+                        rec["eta_sec"] = None if is_paused else eta_sec
                     if self.tree.exists(item_id):
                         vals = list(self.tree.item(item_id, "values"))
-                        vals[1] = status
+                        vals[1] = "Tạm dừng" if (rec and rec["pause_event"].is_set()) else status
                         vals[2] = make_text_bar(pct)
-                        vals[3] = f"{speed_mb:5.2f} MB/s" if speed_mb > 0 else "-"
+                        vals[3] = "-" if (rec and rec["pause_event"].is_set()) or speed_mb <= 0 else f"{speed_mb:5.2f} MB/s"
                         vals[4] = detail
                         self.tree.item(item_id, values=vals)
                     if item_id == selected_iid:
@@ -643,6 +673,45 @@ class StreamSnifferGUI:
         iid = sel[0]
         return iid, self.jobs.get(iid)
 
+    def _toggle_pause_resume(self):
+        iid, rec = self._get_selected_rec()
+        if not rec:
+            return
+        if rec.get("status") == "running":
+            if rec["pause_event"].is_set():
+                rec["pause_event"].clear()
+                rec["status_label"] = "Đang tiếp tục..."
+                if self.tree.exists(iid):
+                    vals = list(self.tree.item(iid, "values"))
+                    vals[1] = "Đang tiếp tục..."
+                    self.tree.item(iid, values=vals)
+                self.footer_var.set(f"Tiếp tục tải: {rec['filename']}.mp4")
+            else:
+                rec["pause_event"].set()
+                rec["status_label"] = "Tạm dừng"
+                rec["speed_mb"] = 0.0
+                if self.tree.exists(iid):
+                    vals = list(self.tree.item(iid, "values"))
+                    vals[1] = "Tạm dừng"
+                    vals[3] = "-"
+                    self.tree.item(iid, values=vals)
+                self.footer_var.set(f"Đã tạm dừng: {rec['filename']}.mp4")
+            self._refresh_idm_panel()
+        elif rec.get("status") == "error" and rec.get("job", {}).get("url"):
+            rec["cancel_event"] = threading.Event()
+            rec["pause_event"] = threading.Event()
+            rec["status"] = "running"
+            rec["status_label"] = "Đang tải lại..."
+            rec["pct"] = 0.0
+            rec["speed_mb"] = 0.0
+            rec["detail"] = "Đang kết nối..."
+            if self.tree.exists(iid):
+                vals = list(self.tree.item(iid, "values"))
+                vals[1], vals[2], vals[3], vals[4] = "Đang tải lại...", make_text_bar(0.0), "-", "Đang kết nối..."
+                self.tree.item(iid, values=vals)
+            self._refresh_idm_panel()
+            threading.Thread(target=self._worker, args=(iid,), daemon=True).start()
+
     def _open_path(self, path):
         try:
             if sys.platform == "win32":
@@ -674,6 +743,7 @@ class StreamSnifferGUI:
         _, rec = self._get_selected_rec()
         if rec and rec.get("status") == "running":
             rec["cancel_event"].set()
+            rec["pause_event"].clear()
             self.footer_var.set("Đang dừng tải...")
 
     def _delete_selected(self):
@@ -682,6 +752,7 @@ class StreamSnifferGUI:
             return
         if rec and rec.get("status") == "running":
             rec["cancel_event"].set()
+            rec["pause_event"].clear()
         path = rec.get("out_file") if rec else None
         if path and os.path.isfile(path):
             if messagebox.askyesno("Xóa file", f"Xóa file khỏi ổ đĩa?\n{path}"):
@@ -736,6 +807,7 @@ class StreamSnifferGUI:
                     "eta_sec": 0,
                     "detail": f"{size_mb:.1f} MB",
                     "cancel_event": threading.Event(),
+                    "pause_event": threading.Event(),
                 }
         except Exception:
             pass

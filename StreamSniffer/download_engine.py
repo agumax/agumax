@@ -336,7 +336,20 @@ class SpeedTracker:
             return self.total_bytes, speed_mb
 
 
-def _fetch_bytes_streamed(url, headers, on_chunk=None, cancel_event=None, timeout=25):
+class _PausedInterrupt(Exception):
+    pass
+
+
+def wait_if_paused(pause_event, cancel_event):
+    while pause_event and pause_event.is_set():
+        if cancel_event and cancel_event.is_set():
+            raise RuntimeError("Đã hủy tải")
+        time.sleep(0.15)
+    if cancel_event and cancel_event.is_set():
+        raise RuntimeError("Đã hủy tải")
+
+
+def _fetch_bytes_streamed(url, headers, on_chunk=None, cancel_event=None, pause_event=None, timeout=25):
     req_headers = dict(headers or {})
     req_headers.setdefault("Accept-Encoding", "gzip, deflate")
     req_headers.setdefault("User-Agent", DEFAULT_UA)
@@ -346,6 +359,8 @@ def _fetch_bytes_streamed(url, headers, on_chunk=None, cancel_event=None, timeou
         while True:
             if cancel_event and cancel_event.is_set():
                 raise RuntimeError("Cancelled")
+            if pause_event and pause_event.is_set():
+                raise _PausedInterrupt()
             buf = resp.read(65536)
             if not buf:
                 break
@@ -364,20 +379,28 @@ def _fetch_bytes_streamed(url, headers, on_chunk=None, cancel_event=None, timeou
         return data
 
 
-def _download_segment(idx, seg_url, byte_range, out_path, headers, strip_ts, encrypted, tracker, cancel_event, retries=4):
+def _download_segment(idx, seg_url, byte_range, out_path, headers, strip_ts, encrypted, tracker, cancel_event, pause_event=None, retries=4):
+    if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+        return idx, os.path.getsize(out_path), None
+
     req_headers = dict(headers or {})
     if byte_range:
         req_headers["Range"] = byte_range
 
-    for attempt in range(retries):
-        if cancel_event and cancel_event.is_set():
+    attempt = 0
+    while attempt < retries:
+        try:
+            wait_if_paused(pause_event, cancel_event)
+        except RuntimeError:
             return idx, 0, "Cancelled"
+
         try:
             data = _fetch_bytes_streamed(
                 seg_url,
                 req_headers,
                 on_chunk=tracker.add if tracker else None,
                 cancel_event=cancel_event,
+                pause_event=pause_event,
                 timeout=25,
             )
             if not encrypted and _looks_like_html_error(data):
@@ -387,10 +410,13 @@ def _download_segment(idx, seg_url, byte_range, out_path, headers, strip_ts, enc
             with open(out_path, "wb") as f:
                 f.write(data)
             return idx, len(data), None
+        except _PausedInterrupt:
+            continue
         except Exception as e:
-            if attempt == retries - 1:
+            attempt += 1
+            if attempt >= retries:
                 return idx, 0, str(e)
-            time.sleep(0.5 * (attempt + 1))
+            time.sleep(0.5 * attempt)
 
 
 def verify_mp4_with_ffprobe(out_file, ffmpeg_bin, expected_duration):
@@ -523,7 +549,7 @@ def _run_ffmpeg_direct(url, audio_url, headers, out_file, ffmpeg_bin, expected_d
         raise
 
 
-def _download_track(label, m3u8_text, base_url, headers, work_dir, prefix, threads, progress_cb, cancel_event):
+def _download_track(label, m3u8_text, base_url, headers, work_dir, prefix, threads, progress_cb, cancel_event, pause_event=None):
     parsed = parse_media_playlist(m3u8_text, base_url)
     total = parsed["seg_count"]
     if total == 0:
@@ -572,18 +598,19 @@ def _download_track(label, m3u8_text, base_url, headers, work_dir, prefix, threa
                 finished = state["finished"]
             if finished:
                 break
+            paused = bool(pause_event and pause_event.is_set())
             dl_bytes, speed_mb = tracker.snapshot()
             total_mb = dl_bytes / (1024 * 1024)
             pct = (done_c / total) * 100.0
             elapsed = max(time.monotonic() - start_t, 0.1)
-            eta = (elapsed * (total - done_c) / done_c) if done_c >= 3 else None
+            eta = (elapsed * (total - done_c) / done_c) if (not paused and done_c >= 3) else None
             if progress_cb:
                 progress_cb(
                     pct=pct,
                     downloaded_mb=total_mb,
-                    speed_mb=speed_mb,
+                    speed_mb=0.0 if paused else speed_mb,
                     detail=f"{done_c}/{total} đoạn ({total_mb:.1f} MB)",
-                    status=f"Đang tải {label}",
+                    status="Tạm dừng" if paused else f"Đang tải {label}",
                     eta_sec=eta,
                 )
             time.sleep(0.2)
@@ -605,6 +632,7 @@ def _download_track(label, m3u8_text, base_url, headers, work_dir, prefix, threa
                     encrypted,
                     tracker,
                     cancel_event,
+                    pause_event,
                 )
                 for idx, s_url, b_range, out_p in seg_jobs
             ]
@@ -663,11 +691,10 @@ def _download_track(label, m3u8_text, base_url, headers, work_dir, prefix, threa
     return local_m3u8_name, parsed["total_duration"], dl_bytes
 
 
-def _download_http_multithread(url, headers, out_file, threads, progress_cb, cancel_event):
+def _download_http_multithread(url, headers, out_file, threads, progress_cb, cancel_event, pause_event=None):
     req_headers = dict(headers or {})
     req_headers.setdefault("User-Agent", DEFAULT_UA)
 
-    # Probe file size & Range support
     total_size = 0
     supports_range = False
     try:
@@ -679,37 +706,60 @@ def _download_http_multithread(url, headers, out_file, threads, progress_cb, can
         pass
 
     if not supports_range or total_size < 2 * 1024 * 1024:
-        req = urllib.request.Request(url, headers=req_headers)
         tracker = SpeedTracker(window_sec=2.0)
         last_emit = 0.0
-        with _OPENER.open(req, timeout=30) as resp, open(out_file, "wb") as f:
-            total_size = total_size or int(resp.headers.get("Content-Length") or 0)
-            while True:
-                if cancel_event and cancel_event.is_set():
-                    raise RuntimeError("Đã hủy tải")
-                chunk = resp.read(131072)
-                if not chunk:
-                    break
-                f.write(chunk)
-                tracker.add(len(chunk))
-                now = time.monotonic()
-                if progress_cb and (now - last_emit) >= 0.2:
-                    last_emit = now
-                    dl, speed_mb = tracker.snapshot()
-                    dl_mb = dl / (1024 * 1024)
-                    pct = (dl / total_size * 100.0) if total_size > 0 else 0.0
-                    eta = ((total_size - dl) / (speed_mb * 1024 * 1024)) if (total_size > dl and speed_mb > 0.01) else None
-                    progress_cb(
-                        pct=pct,
-                        downloaded_mb=dl_mb,
-                        speed_mb=speed_mb,
-                        detail=f"{dl_mb:.1f} MB",
-                        status="Đang tải HTTP",
-                        eta_sec=eta,
-                    )
+        downloaded = 0
+        while True:
+            wait_if_paused(pause_event, cancel_event)
+            h = dict(req_headers)
+            mode = "wb"
+            if supports_range and downloaded > 0:
+                h["Range"] = f"bytes={downloaded}-"
+                mode = "ab"
+            else:
+                downloaded = 0
+
+            req = urllib.request.Request(url, headers=h)
+            paused_mid = False
+            with _OPENER.open(req, timeout=30) as resp, open(out_file, mode) as f:
+                if mode == "wb":
+                    total_size = total_size or int(resp.headers.get("Content-Length") or 0)
+                while True:
+                    if cancel_event and cancel_event.is_set():
+                        raise RuntimeError("Đã hủy tải")
+                    if pause_event and pause_event.is_set():
+                        paused_mid = True
+                        if progress_cb:
+                            dl_mb = downloaded / (1024 * 1024)
+                            pct = (downloaded / total_size * 100.0) if total_size > 0 else 0.0
+                            progress_cb(pct=pct, downloaded_mb=dl_mb, speed_mb=0.0, detail=f"{dl_mb:.1f} MB", status="Tạm dừng", eta_sec=None)
+                        break
+                    chunk = resp.read(131072)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    tracker.add(len(chunk))
+                    now = time.monotonic()
+                    if progress_cb and (now - last_emit) >= 0.2:
+                        last_emit = now
+                        _, speed_mb = tracker.snapshot()
+                        dl_mb = downloaded / (1024 * 1024)
+                        pct = (downloaded / total_size * 100.0) if total_size > 0 else 0.0
+                        eta = ((total_size - downloaded) / (speed_mb * 1024 * 1024)) if (total_size > downloaded and speed_mb > 0.01) else None
+                        progress_cb(
+                            pct=pct,
+                            downloaded_mb=dl_mb,
+                            speed_mb=speed_mb,
+                            detail=f"{dl_mb:.1f} MB",
+                            status="Đang tải HTTP",
+                            eta_sec=eta,
+                        )
+            if not paused_mid:
+                break
         return out_file
 
-    # Multi-part HTTP Range download (FDownload / IDM style)
+    # Multi-part HTTP Range download with byte-level Pause/Resume
     num_parts = min(max(threads, 4), 16)
     part_size = total_size // num_parts
     ranges = []
@@ -728,45 +778,57 @@ def _download_http_multithread(url, headers, out_file, threads, progress_cb, can
             with state_lock:
                 if state["finished"]:
                     break
+            paused = bool(pause_event and pause_event.is_set())
             dl, speed_mb = tracker.snapshot()
             dl_mb = dl / (1024 * 1024)
             tot_mb = total_size / (1024 * 1024)
             pct = min(99.5, (dl / total_size) * 100.0)
-            eta = ((total_size - dl) / (speed_mb * 1024 * 1024)) if (total_size > dl and speed_mb > 0.01) else None
+            eta = ((total_size - dl) / (speed_mb * 1024 * 1024)) if (not paused and total_size > dl and speed_mb > 0.01) else None
             if progress_cb:
                 progress_cb(
                     pct=pct,
                     downloaded_mb=dl_mb,
-                    speed_mb=speed_mb,
+                    speed_mb=0.0 if paused else speed_mb,
                     detail=f"{dl_mb:.1f} / {tot_mb:.1f} MB ({num_parts} luồng)",
-                    status="Đang tải HTTP",
+                    status="Tạm dừng" if paused else "Đang tải HTTP",
                     eta_sec=eta,
                 )
             time.sleep(0.2)
 
     def fetch_part(idx, start_b, end_b):
         part_path = os.path.join(tmp_dir, f"part_{idx:03d}.bin")
-        h = dict(req_headers)
-        h["Range"] = f"bytes={start_b}-{end_b}"
-        for attempt in range(4):
-            if cancel_event and cancel_event.is_set():
-                raise RuntimeError("Đã hủy tải")
+        attempt = 0
+        while attempt < 4:
+            wait_if_paused(pause_event, cancel_event)
+            existing = os.path.getsize(part_path) if os.path.isfile(part_path) else 0
+            cur_start = start_b + existing
+            if cur_start > end_b:
+                return part_path
+            h = dict(req_headers)
+            h["Range"] = f"bytes={cur_start}-{end_b}"
             try:
                 req = urllib.request.Request(url, headers=h)
-                with _OPENER.open(req, timeout=30) as resp, open(part_path, "wb") as pf:
+                mode = "ab" if existing > 0 else "wb"
+                paused_mid = False
+                with _OPENER.open(req, timeout=30) as resp, open(part_path, mode) as pf:
                     while True:
                         if cancel_event and cancel_event.is_set():
                             raise RuntimeError("Đã hủy tải")
+                        if pause_event and pause_event.is_set():
+                            paused_mid = True
+                            break
                         chunk = resp.read(131072)
                         if not chunk:
                             break
                         pf.write(chunk)
                         tracker.add(len(chunk))
-                return part_path
+                if not paused_mid:
+                    return part_path
             except Exception:
-                if attempt == 3:
+                attempt += 1
+                if attempt >= 4:
                     raise
-                time.sleep(0.5 * (attempt + 1))
+                time.sleep(0.5 * attempt)
 
     rep_thread = threading.Thread(target=report_loop, daemon=True)
     rep_thread.start()
@@ -790,7 +852,7 @@ def _download_http_multithread(url, headers, out_file, threads, progress_cb, can
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def run_download_job(job, progress_cb=None, cancel_event=None):
+def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None):
     cfg = load_config()
     threads = int(job.get("threads") or cfg.get("threads", 24))
     ffmpeg_bin = cfg.get("ffmpeg_path", "ffmpeg")
@@ -826,7 +888,7 @@ def run_download_job(job, progress_cb=None, cancel_event=None):
     if not is_hls:
         if progress_cb:
             progress_cb(pct=0, downloaded_mb=0, speed_mb=0, detail="Đang kết nối...", status="Đang tải HTTP", eta_sec=None)
-        _download_http_multithread(url, headers, out_file, threads, progress_cb, cancel_event)
+        _download_http_multithread(url, headers, out_file, threads, progress_cb, cancel_event, pause_event)
         size_mb = os.path.getsize(out_file) / (1024 * 1024)
         if progress_cb:
             progress_cb(pct=100, downloaded_mb=size_mb, speed_mb=0, detail=f"{size_mb:.1f} MB", status="Hoàn tất", eta_sec=0)
@@ -879,7 +941,7 @@ def run_download_job(job, progress_cb=None, cancel_event=None):
         tmp_dir = tempfile.mkdtemp(prefix="ss_hls_")
         try:
             v_local, expected_dur, v_bytes = _download_track(
-                "Video", text, target_url, headers, tmp_dir, "v", threads, progress_cb, cancel_event
+                "Video", text, target_url, headers, tmp_dir, "v", threads, progress_cb, cancel_event, pause_event
             )
             a_local = None
             if audio_url:
@@ -887,11 +949,12 @@ def run_download_job(job, progress_cb=None, cancel_event=None):
                     a_text = fetch_text(audio_url, headers)
                     if a_text.lstrip().startswith("#EXTM3U"):
                         a_local, _, _ = _download_track(
-                            "Audio", a_text, audio_url, headers, tmp_dir, "a", threads, progress_cb, cancel_event
+                            "Audio", a_text, audio_url, headers, tmp_dir, "a", threads, progress_cb, cancel_event, pause_event
                         )
                 except Exception:
                     pass
 
+            wait_if_paused(pause_event, cancel_event)
             if progress_cb:
                 progress_cb(
                     pct=99.0,
@@ -942,8 +1005,7 @@ def run_download_job(job, progress_cb=None, cancel_event=None):
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
     if not mux_ok:
-        if cancel_event and cancel_event.is_set():
-            raise RuntimeError("Đã hủy tải")
+        wait_if_paused(pause_event, cancel_event)
         if progress_cb:
             progress_cb(pct=5.0, downloaded_mb=0, speed_mb=0, detail="Đang kết nối FFmpeg trực tiếp...", status="FFmpeg Direct", eta_sec=None)
         _run_ffmpeg_direct(
