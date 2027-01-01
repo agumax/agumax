@@ -289,6 +289,7 @@ function createStreamCard(stream, sortedSubs) {
       mode: "auto",
       url: targetUrl,
       audioUrl,
+      pageUrl: stream.pageUrl || "",
       filename: finalName,
       streamType: stream.streamType,
       headers: stream.headers || {},

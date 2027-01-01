@@ -217,10 +217,25 @@ def pick_best_variant_and_audio(m3u8_text, base_url, max_height=0):
 
 def _strip_fake_ts_header(data):
     if len(data) > 400 and data[0] != 0x47:
-        limit = min(16384, len(data) - 377)
+        limit = min(262144, len(data) - 377)
         for i in range(1, limit):
             if data[i] == 0x47 and data[i + 188] == 0x47 and data[i + 376] == 0x47:
                 return data[i:]
+    return data
+
+
+def _strip_fake_fmp4_header(data):
+    if len(data) > 32:
+        box = data[4:8]
+        if box not in (b"ftyp", b"styp", b"sidx", b"moof", b"moov", b"free", b"mdat", b"emsg"):
+            limit = min(262144, len(data) - 8)
+            best = -1
+            for marker in (b"styp", b"ftyp", b"sidx", b"moof"):
+                pos = data.find(marker, 4, limit)
+                if pos >= 4 and (best == -1 or pos - 4 < best):
+                    best = pos - 4
+            if best > 0:
+                return data[best:]
     return data
 
 
@@ -407,6 +422,8 @@ def _download_segment(idx, seg_url, byte_range, out_path, headers, strip_ts, enc
                 raise RuntimeError("Server returned HTML/JSON error")
             if strip_ts and not encrypted:
                 data = _strip_fake_ts_header(data)
+            elif not strip_ts and not encrypted:
+                data = _strip_fake_fmp4_header(data)
             with open(out_path, "wb") as f:
                 f.write(data)
             return idx, len(data), None
@@ -424,9 +441,9 @@ def verify_mp4_with_ffprobe(out_file, ffmpeg_bin, expected_duration):
         return False, "File quá nhỏ hoặc không tồn tại"
 
     ffprobe_bin = re.sub(r"ffmpeg(\.exe)?$", r"ffprobe\1", ffmpeg_bin, flags=re.I)
-    if not shutil.which(ffprobe_bin):
+    if not os.path.isfile(ffprobe_bin) and not shutil.which(ffprobe_bin):
         ffprobe_bin = "ffprobe"
-    if not shutil.which(ffprobe_bin):
+    if not os.path.isfile(ffprobe_bin) and not shutil.which(ffprobe_bin):
         return True, "OK"
 
     try:
@@ -446,6 +463,8 @@ def verify_mp4_with_ffprobe(out_file, ffmpeg_bin, expected_duration):
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=20,
             **kw,
         )
@@ -485,7 +504,7 @@ def _run_ffmpeg_direct(url, audio_url, headers, out_file, ffmpeg_bin, expected_d
         if header_str:
             cmd += ["-headers", header_str]
         cmd += ["-i", audio_url, "-map", "0:v:0", "-map", "1:a:0?"]
-    cmd += ["-c", "copy", "-fflags", "+genpts", "-movflags", "+faststart", out_file]
+    cmd += ["-c", "copy", "-fflags", "+genpts", "-movflags", "+faststart", "-f", "mp4", out_file]
 
     kw = {}
     if sys.platform == "win32":
@@ -494,12 +513,26 @@ def _run_ffmpeg_direct(url, audio_url, headers, out_file, ffmpeg_bin, expected_d
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
         **kw,
     )
+
+    stderr_tail = deque(maxlen=25)
+
+    def drain_stderr():
+        try:
+            for line in proc.stderr:
+                s = line.strip()
+                if s:
+                    stderr_tail.append(s)
+        except Exception:
+            pass
+
+    err_thread = threading.Thread(target=drain_stderr, daemon=True)
+    err_thread.start()
 
     tracker = SpeedTracker(window_sec=2.5)
     last_total_bytes = 0
@@ -541,8 +574,10 @@ def _run_ffmpeg_direct(url, audio_url, headers, out_file, ffmpeg_bin, expected_d
                         eta_sec=eta,
                     )
         rc = proc.wait()
+        err_thread.join(timeout=1.0)
         if rc != 0:
-            raise subprocess.CalledProcessError(rc, cmd)
+            err_msg = " | ".join(list(stderr_tail)[-4:])
+            raise RuntimeError(f"FFmpeg lỗi ({rc}): {err_msg or 'Invalid stream data'}")
     except Exception:
         if proc.poll() is None:
             proc.terminate()
@@ -877,7 +912,7 @@ def cleanup_stale_temp_dirs(output_dir=None):
     if output_dir and os.path.isdir(output_dir):
         try:
             for name in os.listdir(output_dir):
-                if name.endswith(".downloading.mp4"):
+                if ".downloading." in name:
                     try:
                         os.remove(os.path.join(output_dir, name))
                         removed += 1
@@ -896,23 +931,65 @@ def _safe_remove(path):
         pass
 
 
+def resolve_output_names(filename, url, is_hls):
+    safe = sanitize_filename(filename)
+    if is_hls:
+        stem = re.sub(r"\.(mp4|mkv|ts|m3u8)$", "", safe, flags=re.I) or "video"
+        return stem, f"{stem}.mp4", f"{stem}.downloading.mp4"
+
+    # Check if filename or URL has a known extension
+    m_fn = re.search(r"\.([A-Za-z0-9]{2,5})$", safe)
+    if m_fn:
+        ext = "." + m_fn.group(1).lower()
+        stem = safe[: -len(ext)] or "file"
+    else:
+        url_path = urllib.parse.urlparse(url).path
+        m_url = re.search(r"\.([A-Za-z0-9]{2,5})$", os.path.basename(url_path))
+        ext = ("." + m_url.group(1).lower()) if m_url else ".mp4"
+        stem = safe
+    return stem, f"{stem}{ext}", f"{stem}.downloading{ext}"
+
+
+def _concat_track_segments(tmp_dir, prefix):
+    files = sorted(os.listdir(tmp_dir))
+    inits = [os.path.join(tmp_dir, n) for n in files if n.startswith(f"{prefix}_init_")]
+    segs = [os.path.join(tmp_dir, n) for n in files if n.startswith(f"{prefix}_seg_")]
+    if not segs:
+        return None, False
+    is_fmp4 = bool(inits) or segs[0].endswith(".m4s")
+    out_ext = ".mp4" if is_fmp4 else ".ts"
+    concat_path = os.path.join(tmp_dir, f"{prefix}_concat{out_ext}")
+    with open(concat_path, "wb") as out_f:
+        for p in inits + segs:
+            if os.path.isfile(p) and os.path.getsize(p) > 0:
+                with open(p, "rb") as pf:
+                    shutil.copyfileobj(pf, out_f)
+    return concat_path, is_fmp4
+
+
 def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None):
     cfg = load_config()
     threads = int(job.get("threads") or cfg.get("threads", 24))
     ffmpeg_bin = cfg.get("ffmpeg_path", "ffmpeg")
     n_m3u8dl = cfg.get("n_m3u8dl_re_path", "N_m3u8DL-RE")
-    output_dir = get_output_dir(cfg)
+    if job.get("output_dir"):
+        output_dir = os.path.abspath(os.path.expanduser(job["output_dir"]))
+        os.makedirs(output_dir, exist_ok=True)
+    else:
+        output_dir = get_output_dir(cfg)
 
     url = job["url"]
     audio_url = job.get("audioUrl", "")
     stream_type = (job.get("streamType") or "HLS").upper()
-    filename = sanitize_filename(job.get("filename", "video"))
     headers = job.get("headers") or {}
     subtitles = job.get("subtitles") or []
 
     is_hls = stream_type in ("HLS", "M3U8") or ".m3u8" in url.lower()
-    out_file = os.path.join(output_dir, f"{filename}.mp4")
-    staging_file = os.path.join(output_dir, f"{filename}.downloading.mp4")
+    stem, final_name, staging_name = resolve_output_names(
+        job.get("filename", "video"), url, is_hls
+    )
+    out_file = os.path.join(output_dir, final_name)
+    staging_file = os.path.join(output_dir, staging_name)
 
     saved_subs = []
     if subtitles:
@@ -922,7 +999,7 @@ def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None)
             if not sub_url:
                 continue
             suffix = "" if idx == 0 else f".{idx + 1}"
-            out_srt = os.path.join(output_dir, f"{filename}{suffix}.srt")
+            out_srt = os.path.join(output_dir, f"{stem}{suffix}.srt")
             sub_headers = sub.get("headers") or headers
             try:
                 if download_subtitle_as_srt(sub_url, sub_headers, out_srt, sub.get("format", "vtt")):
@@ -952,7 +1029,7 @@ def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None)
                 "--save-dir",
                 output_dir,
                 "--save-name",
-                filename,
+                stem,
                 "--thread-count",
                 str(threads),
                 "--auto-select",
@@ -984,6 +1061,8 @@ def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None)
             text = fetch_text(target_url, headers)
 
         mux_ok = False
+        tracks_downloaded = False
+        mux_err = ""
         expected_dur = 0.0
 
         if text.lstrip().startswith("#EXTM3U"):
@@ -992,6 +1071,7 @@ def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None)
                 v_local, expected_dur, v_bytes = _download_track(
                     "Video", text, target_url, headers, tmp_dir, "v", threads, progress_cb, cancel_event, pause_event
                 )
+                tracks_downloaded = True
                 a_local = None
                 if audio_url:
                     try:
@@ -1013,6 +1093,31 @@ def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None)
                         status="Đang ghép MP4",
                         eta_sec=0,
                     )
+
+                kw = {}
+                if sys.platform == "win32":
+                    kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+
+                def _try_mux(mux_cmd):
+                    nonlocal mux_err
+                    res = subprocess.run(
+                        mux_cmd,
+                        cwd=tmp_dir,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        **kw,
+                    )
+                    if res.returncode == 0:
+                        valid, reason = verify_mp4_with_ffprobe(staging_file, ffmpeg_bin, expected_dur)
+                        if valid:
+                            return True
+                        mux_err = reason
+                    else:
+                        tail = [l.strip() for l in (res.stderr or "").splitlines() if l.strip()][-3:]
+                        mux_err = " | ".join(tail) or f"exit {res.returncode}"
+                    return False
 
                 cmd = [
                     ffmpeg_bin,
@@ -1037,23 +1142,39 @@ def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None)
                         "-map",
                         "1:a:0?",
                     ]
-                cmd += ["-c", "copy", "-fflags", "+genpts", "-movflags", "+faststart", staging_file]
+                cmd += ["-c", "copy", "-fflags", "+genpts", "-movflags", "+faststart", "-f", "mp4", staging_file]
+                mux_ok = _try_mux(cmd)
 
-                kw = {}
-                if sys.platform == "win32":
-                    kw["creationflags"] = subprocess.CREATE_NO_WINDOW
-                res = subprocess.run(cmd, cwd=tmp_dir, capture_output=True, text=True, **kw)
-                if res.returncode == 0:
-                    valid, _ = verify_mp4_with_ffprobe(staging_file, ffmpeg_bin, expected_dur)
-                    if valid:
-                        mux_ok = True
-            except Exception:
+                # Stage 2 fallback: direct binary concat when HLS playlist mux fails & track is unencrypted
+                has_keys = any(n.startswith(("v_key_", "a_key_")) for n in os.listdir(tmp_dir))
+                if not mux_ok and not has_keys:
+                    v_cat, v_fmp4 = _concat_track_segments(tmp_dir, "v")
+                    a_cat, a_fmp4 = (_concat_track_segments(tmp_dir, "a") if a_local else (None, False))
+                    if v_cat:
+                        cmd2 = [ffmpeg_bin, "-y", "-fflags", "+genpts+discardcorrupt", "-err_detect", "ignore_err"]
+                        if not v_fmp4:
+                            cmd2 += ["-f", "mpegts"]
+                        cmd2 += ["-i", v_cat]
+                        if a_cat:
+                            if not a_fmp4:
+                                cmd2 += ["-f", "mpegts"]
+                            cmd2 += ["-i", a_cat, "-map", "0:v:0", "-map", "1:a:0?"]
+                        cmd2_copy = cmd2 + ["-c", "copy", "-movflags", "+faststart", "-f", "mp4", staging_file]
+                        mux_ok = _try_mux(cmd2_copy)
+                        if not mux_ok:
+                            cmd2_aac = cmd2 + ["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4", staging_file]
+                            mux_ok = _try_mux(cmd2_aac)
+            except Exception as exc:
                 if cancel_event and cancel_event.is_set():
                     raise
+                if not mux_err:
+                    mux_err = str(exc)
             finally:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
 
         if not mux_ok:
+            if tracks_downloaded:
+                raise RuntimeError(f"Tải đủ segment nhưng ghép MP4 lỗi: {mux_err or 'Không xác định'}")
             wait_if_paused(pause_event, cancel_event)
             if progress_cb:
                 progress_cb(pct=5.0, downloaded_mb=0, speed_mb=0, detail="Đang kết nối FFmpeg trực tiếp...", status="FFmpeg Direct", eta_sec=None)

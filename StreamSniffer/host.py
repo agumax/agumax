@@ -231,6 +231,7 @@ def handle_download(msg, cfg):
     job = {
         "url": url,
         "audioUrl": msg.get("audioUrl", "").strip(),
+        "pageUrl": msg.get("pageUrl", "").strip(),
         "filename": filename,
         "headers": headers,
         "streamType": stream_type,

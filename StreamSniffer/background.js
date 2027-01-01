@@ -585,6 +585,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       mode: msg.mode || "auto",
       url: msg.url,
       audioUrl: msg.audioUrl || "",
+      pageUrl: msg.pageUrl || "",
       filename: sanitizeFilename(msg.filename),
       streamType: msg.streamType || "HLS",
       headers: msg.headers || {},

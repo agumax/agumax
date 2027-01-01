@@ -1,956 +1,2054 @@
-import json
-import os
-import queue
-import socket
-import subprocess
 import sys
-import threading
-import time
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
 
 sys.dont_write_bytecode = True
 
-from download_engine import (
-    cleanup_stale_temp_dirs,
-    format_duration,
-    get_output_dir,
-    load_config,
-    run_download_job,
-    sanitize_filename,
-    save_config,
-)
+import json
+import os
+import queue
+import shutil
+import socket
+import subprocess
+import threading
+import time
+import urllib.parse
+import uuid
+import webbrowser
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+import download_engine  # noqa: E402
+
 PORT_FILE = os.path.join(BASE_DIR, "gui_port.txt")
 HISTORY_FILE = os.path.join(BASE_DIR, "history.json")
 DEFAULT_PORT = 47831
 
+# iLoad-inspired dark & orange palette
+BG_APP = "#0B0D11"
+BG_SIDEBAR = "#111318"
+BG_CARD = "#14171E"
+BG_HEADER = "#111318"
+BG_ROW = "#111318"
+BG_ROW_ALT = "#12151C"
+BG_ROW_HOVER = "#181C24"
+BG_ROW_SELECTED = "#1C2331"
+BG_INPUT = "#0E1015"
+BG_BTN = "#1B202C"
+BG_BTN_HOVER = "#252B3B"
+BG_BORDER = "#1F2430"
+BG_PILL_MUTED = "#1D222D"
 
-def make_text_bar(pct):
-    filled = int(round(max(0.0, min(100.0, pct)) / 10.0))
-    return f"[{'█' * filled}{'░' * (10 - filled)}] {pct:5.1f}%"
+ACCENT_ORANGE = "#FF6A1A"
+ACCENT_ORANGE_HOVER = "#FF8038"
+ACCENT_ORANGE_SOFT = "#2D1A12"
+
+COLOR_GREEN = "#22C55E"
+COLOR_GREEN_DARK = "#143022"
+COLOR_BLUE = "#38BDF8"
+COLOR_BLUE_DARK = "#13293D"
+COLOR_AMBER = "#F59E0B"
+COLOR_AMBER_DARK = "#332510"
+COLOR_RED = "#F87171"
+COLOR_RED_DARK = "#38181D"
+COLOR_GRAY_DARK = "#222733"
+
+TEXT_PRIMARY = "#F3F4F6"
+TEXT_SECONDARY = "#9CA3AF"
+TEXT_MUTED = "#6B7280"
+
+FONT_FAMILY = "Segoe UI" if sys.platform.startswith("win") else "DejaVu Sans"
+
+VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".flv", ".ts", ".m4v", ".m3u8", ".mpd"}
+AUDIO_EXTS = {".mp3", ".aac", ".flac", ".wav", ".ogg", ".m4a", ".opus", ".wma"}
+DOC_EXTS = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".srt", ".vtt", ".ass", ".csv", ".md"}
+ARCHIVE_EXTS = {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".iso"}
+
+BADGE_COLORS = {
+    "MP4": ("#38BDF8", "#13293D"),
+    "HLS": ("#FF6A1A", "#2D1A12"),
+    "MKV": ("#38BDF8", "#13293D"),
+    "RAR": ("#A78BFA", "#231B38"),
+    "ZIP": ("#A78BFA", "#231B38"),
+    "7Z": ("#A78BFA", "#231B38"),
+    "MP3": ("#F472B6", "#351728"),
+    "M4A": ("#F472B6", "#351728"),
+    "PDF": ("#F87171", "#38181D"),
+    "SRT": ("#34D399", "#123228"),
+}
 
 
-class StreamSnifferGUI:
-    def __init__(self, root):
-        self.root = root
-        self.root.title("StreamSniffer")
-        self.root.geometry("940x620")
-        self.root.minsize(780, 500)
-        self.root.configure(bg="#0b0d12")
+def enable_windows_dpi_awareness():
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
 
-        self.cfg = load_config()
-        cleanup_stale_temp_dirs(get_output_dir(self.cfg))
-        self.ui_queue = queue.Queue()
-        self.jobs = {}
-
-        self._setup_styles()
-        self._build_ui()
-        self._load_history()
-        self._start_ipc_server()
-
-        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.root.after(100, self._poll_queue)
-
-        if len(sys.argv) >= 2 and os.path.isfile(sys.argv[1]):
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
             try:
-                with open(sys.argv[1], "r", encoding="utf-8") as f:
-                    job = json.load(f)
-                os.remove(sys.argv[1])
-                self.add_download_job(job)
+                import ctypes
+
+                ctypes.windll.user32.SetProcessDPIAware()
             except Exception:
                 pass
 
-    def _setup_styles(self):
+
+def detect_category(filename: str, url: str = "", stream_type: str = "") -> str:
+    ext = os.path.splitext((filename or "").strip().lower())[1]
+    if not ext and url:
+        path = urllib.parse.urlparse(url).path.lower()
+        ext = os.path.splitext(path)[1]
+    if stream_type in ("hls", "mpd") or ext in VIDEO_EXTS:
+        return "video"
+    if ext in AUDIO_EXTS:
+        return "audio"
+    if ext in DOC_EXTS:
+        return "document"
+    if ext in ARCHIVE_EXTS:
+        return "archive"
+    if "m3u8" in (url or "").lower():
+        return "video"
+    return "other"
+
+
+def extract_format_badge(filename: str, url: str = "", stream_type: str = "") -> str:
+    ext = os.path.splitext((filename or "").strip())[1].lstrip(".").upper()
+    if ext and len(ext) <= 5:
+        return ext
+    if stream_type == "hls" or "m3u8" in (url or "").lower():
+        return "HLS"
+    if url:
+        path_ext = os.path.splitext(urllib.parse.urlparse(url).path)[1].lstrip(".").upper()
+        if path_ext and len(path_ext) <= 5:
+            return path_ext
+    return "FILE"
+
+
+def extract_domain(page_url: str = "", url: str = "") -> str:
+    for candidate in (page_url, url):
+        if not candidate:
+            continue
+        try:
+            netloc = urllib.parse.urlparse(candidate).netloc
+            if netloc:
+                return netloc.lower()
+        except Exception:
+            pass
+    return "trực tiếp"
+
+
+def format_bytes_human(num_bytes: float) -> str:
+    if not num_bytes or num_bytes <= 0:
+        return "0 B"
+    units = ["B", "KB", "MB", "GB", "TB"]
+    val = float(num_bytes)
+    idx = 0
+    while val >= 1024.0 and idx < len(units) - 1:
+        val /= 1024.0
+        idx += 1
+    if idx == 0:
+        return f"{int(val)} B"
+    if val >= 100:
+        return f"{val:.1f} {units[idx]}"
+    return f"{val:.2f} {units[idx]}"
+
+
+def format_mb_human(mb_val: float) -> str:
+    if not mb_val or mb_val <= 0:
+        return "0 MB"
+    return format_bytes_human(mb_val * 1024.0 * 1024.0)
+
+
+def format_speed(speed_mb: float) -> str:
+    if not speed_mb or speed_mb <= 0:
+        return "—"
+    if speed_mb < 1.0:
+        kb = speed_mb * 1024.0
+        return f"{kb:.0f} KB/s"
+    return f"{speed_mb:.2f} MB/s"
+
+
+def format_eta(seconds: float) -> str:
+    if seconds is None or seconds < 0:
+        return "—"
+    sec = int(seconds)
+    if sec >= 3600:
+        h = sec // 3600
+        m = (sec % 3600) // 60
+        s = sec % 60
+        return f"{h:d}:{m:02d}:{s:02d}"
+    m = sec // 60
+    s = sec % 60
+    return f"{m:02d}:{s:02d}"
+
+
+def open_path_in_os(path: str):
+    if not path or not os.path.exists(path):
+        return False
+    try:
+        if sys.platform.startswith("win"):
+            os.startfile(path)
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+        return True
+    except Exception:
+        return False
+
+
+def reveal_in_folder(path: str, fallback_dir: str = ""):
+    try:
+        if sys.platform.startswith("win"):
+            if path and os.path.exists(path):
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+                return True
+            target = fallback_dir or (os.path.dirname(path) if path else "")
+            if target and os.path.exists(target):
+                os.startfile(target)
+                return True
+        else:
+            target = os.path.dirname(path) if path and os.path.exists(path) else (fallback_dir or os.path.dirname(path or ""))
+            if target and os.path.exists(target):
+                return open_path_in_os(target)
+    except Exception:
+        pass
+    return False
+
+
+class RoundedBadge(tk.Label):
+    def __init__(self, parent, text="", fg=TEXT_PRIMARY, bg=BG_PILL_MUTED, font_size=8, bold=True, padx=7, pady=2, **kwargs):
+        weight = "bold" if bold else "normal"
+        super().__init__(
+            parent,
+            text=text,
+            fg=fg,
+            bg=bg,
+            font=(FONT_FAMILY, font_size, weight),
+            padx=padx,
+            pady=pady,
+            **kwargs,
+        )
+
+
+class AddLinkDialog(tk.Toplevel):
+    def __init__(self, parent, cfg, on_submit):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.on_submit = on_submit
+        self.title("Thêm link tải mới")
+        self.configure(bg=BG_CARD)
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        w, h = 560, 445
+        px = parent.winfo_rootx() + max(20, (parent.winfo_width() - w) // 2)
+        py = parent.winfo_rooty() + max(20, (parent.winfo_height() - h) // 2)
+        self.geometry(f"{w}x{h}+{px}+{py}")
+
+        container = tk.Frame(self, bg=BG_CARD, padx=22, pady=18)
+        container.pack(fill="both", expand=True)
+
+        tk.Label(
+            container,
+            text="Thêm tác vụ tải xuống mới",
+            fg=TEXT_PRIMARY,
+            bg=BG_CARD,
+            font=(FONT_FAMILY, 13, "bold"),
+            anchor="w",
+        ).pack(fill="x")
+        tk.Label(
+            container,
+            text="Hỗ trợ link trực tiếp (MP4, RAR, ZIP, MP3, PDF...) và luồng HLS (.m3u8)",
+            fg=TEXT_MUTED,
+            bg=BG_CARD,
+            font=(FONT_FAMILY, 9),
+            anchor="w",
+        ).pack(fill="x", pady=(2, 14))
+
+        # URL
+        tk.Label(container, text="URL tải xuống *", fg=TEXT_SECONDARY, bg=BG_CARD, font=(FONT_FAMILY, 9, "bold"), anchor="w").pack(fill="x")
+        url_row = tk.Frame(container, bg=BG_CARD)
+        url_row.pack(fill="x", pady=(4, 10))
+        self.url_var = tk.StringVar()
+        try:
+            clip = parent.clipboard_get().strip()
+            if clip.startswith(("http://", "https://")):
+                self.url_var.set(clip)
+        except Exception:
+            pass
+        self.url_entry = tk.Entry(
+            url_row,
+            textvariable=self.url_var,
+            bg=BG_INPUT,
+            fg=TEXT_PRIMARY,
+            insertbackground=TEXT_PRIMARY,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BG_BORDER,
+            highlightcolor=ACCENT_ORANGE,
+            font=(FONT_FAMILY, 10),
+        )
+        self.url_entry.pack(side="left", fill="x", expand=True, ipady=6)
+
+        paste_btn = tk.Button(
+            url_row,
+            text="Dán",
+            command=self._paste_clipboard,
+            bg=BG_BTN,
+            fg=TEXT_PRIMARY,
+            activebackground=BG_BTN_HOVER,
+            activeforeground=TEXT_PRIMARY,
+            relief="flat",
+            font=(FONT_FAMILY, 9),
+            padx=12,
+            cursor="hand2",
+        )
+        paste_btn.pack(side="left", padx=(8, 0), ipady=3)
+
+        # Filename
+        tk.Label(container, text="Tên tệp (tuỳ chọn)", fg=TEXT_SECONDARY, bg=BG_CARD, font=(FONT_FAMILY, 9, "bold"), anchor="w").pack(fill="x")
+        self.name_var = tk.StringVar()
+        tk.Entry(
+            container,
+            textvariable=self.name_var,
+            bg=BG_INPUT,
+            fg=TEXT_PRIMARY,
+            insertbackground=TEXT_PRIMARY,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BG_BORDER,
+            highlightcolor=ACCENT_ORANGE,
+            font=(FONT_FAMILY, 10),
+        ).pack(fill="x", pady=(4, 10), ipady=6)
+
+        # Page URL / Referer
+        tk.Label(container, text="Trang nguồn / Referer (tuỳ chọn)", fg=TEXT_SECONDARY, bg=BG_CARD, font=(FONT_FAMILY, 9, "bold"), anchor="w").pack(fill="x")
+        self.referer_var = tk.StringVar()
+        tk.Entry(
+            container,
+            textvariable=self.referer_var,
+            bg=BG_INPUT,
+            fg=TEXT_PRIMARY,
+            insertbackground=TEXT_PRIMARY,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BG_BORDER,
+            highlightcolor=ACCENT_ORANGE,
+            font=(FONT_FAMILY, 10),
+        ).pack(fill="x", pady=(4, 10), ipady=6)
+
+        # Output folder
+        tk.Label(container, text="Lưu vào thư mục", fg=TEXT_SECONDARY, bg=BG_CARD, font=(FONT_FAMILY, 9, "bold"), anchor="w").pack(fill="x")
+        dir_row = tk.Frame(container, bg=BG_CARD)
+        dir_row.pack(fill="x", pady=(4, 10))
+        self.dir_var = tk.StringVar(value=download_engine.get_output_dir(cfg))
+        tk.Entry(
+            dir_row,
+            textvariable=self.dir_var,
+            bg=BG_INPUT,
+            fg=TEXT_PRIMARY,
+            insertbackground=TEXT_PRIMARY,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BG_BORDER,
+            highlightcolor=ACCENT_ORANGE,
+            font=(FONT_FAMILY, 9),
+        ).pack(side="left", fill="x", expand=True, ipady=6)
+        tk.Button(
+            dir_row,
+            text="Chọn...",
+            command=self._choose_dir,
+            bg=BG_BTN,
+            fg=TEXT_PRIMARY,
+            activebackground=BG_BTN_HOVER,
+            activeforeground=TEXT_PRIMARY,
+            relief="flat",
+            font=(FONT_FAMILY, 9),
+            padx=12,
+            cursor="hand2",
+        ).pack(side="left", padx=(8, 0), ipady=3)
+
+        # Quality + Type row
+        opts_row = tk.Frame(container, bg=BG_CARD)
+        opts_row.pack(fill="x", pady=(4, 14))
+
+        q_frame = tk.Frame(opts_row, bg=BG_CARD)
+        q_frame.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        tk.Label(q_frame, text="Chất lượng (HLS)", fg=TEXT_SECONDARY, bg=BG_CARD, font=(FONT_FAMILY, 9, "bold"), anchor="w").pack(fill="x")
+        self.quality_map = {
+            "Gốc (Tốt nhất)": 0,
+            "2K (1440p)": 1440,
+            "Full HD (1080p)": 1080,
+            "HD (720p)": 720,
+            "SD (480p)": 480,
+        }
+        cur_mh = int(cfg.get("max_height", 0) or 0)
+        default_q = next((k for k, v in self.quality_map.items() if v == cur_mh), "Gốc (Tốt nhất)")
+        self.quality_var = tk.StringVar(value=default_q)
+        q_menu = ttk.Combobox(q_frame, textvariable=self.quality_var, values=list(self.quality_map.keys()), state="readonly")
+        q_menu.pack(fill="x", pady=(4, 0))
+
+        t_frame = tk.Frame(opts_row, bg=BG_CARD)
+        t_frame.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        tk.Label(t_frame, text="Loại tải xuống", fg=TEXT_SECONDARY, bg=BG_CARD, font=(FONT_FAMILY, 9, "bold"), anchor="w").pack(fill="x")
+        self.type_map = {
+            "Tự động nhận diện": "auto",
+            "HLS / M3U8 (24 luồng)": "hls",
+            "Trực tiếp / HTTP Range": "direct",
+        }
+        self.type_var = tk.StringVar(value="Tự động nhận diện")
+        t_menu = ttk.Combobox(t_frame, textvariable=self.type_var, values=list(self.type_map.keys()), state="readonly")
+        t_menu.pack(fill="x", pady=(4, 0))
+
+        # Action buttons
+        btn_row = tk.Frame(container, bg=BG_CARD)
+        btn_row.pack(fill="x", pady=(6, 0))
+        tk.Button(
+            btn_row,
+            text="Bắt đầu tải xuống",
+            command=self._submit,
+            bg=ACCENT_ORANGE,
+            fg="#FFFFFF",
+            activebackground=ACCENT_ORANGE_HOVER,
+            activeforeground="#FFFFFF",
+            relief="flat",
+            font=(FONT_FAMILY, 10, "bold"),
+            padx=18,
+            pady=7,
+            cursor="hand2",
+        ).pack(side="right")
+        tk.Button(
+            btn_row,
+            text="Huỷ",
+            command=self.destroy,
+            bg=BG_BTN,
+            fg=TEXT_SECONDARY,
+            activebackground=BG_BTN_HOVER,
+            activeforeground=TEXT_PRIMARY,
+            relief="flat",
+            font=(FONT_FAMILY, 10),
+            padx=16,
+            pady=7,
+            cursor="hand2",
+        ).pack(side="right", padx=(0, 10))
+
+        self.url_entry.focus_set()
+        self.bind("<Return>", lambda _e: self._submit())
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+    def _paste_clipboard(self):
+        try:
+            clip = self.clipboard_get().strip()
+            if clip:
+                self.url_var.set(clip)
+        except Exception:
+            pass
+
+    def _choose_dir(self):
+        chosen = filedialog.askdirectory(parent=self, initialdir=self.dir_var.get() or BASE_DIR)
+        if chosen:
+            self.dir_var.set(chosen)
+
+    def _submit(self):
+        url = self.url_var.get().strip()
+        if not url.startswith(("http://", "https://")):
+            messagebox.showwarning("Link không hợp lệ", "Vui lòng nhập URL bắt đầu bằng http:// hoặc https://", parent=self)
+            return
+        name = self.name_var.get().strip()
+        if not name:
+            parsed_path = urllib.parse.urlparse(url).path
+            guessed = os.path.basename(urllib.parse.unquote(parsed_path)) if parsed_path else ""
+            name = guessed or f"download_{int(time.time())}"
+        ref = self.referer_var.get().strip()
+        stype = self.type_map.get(self.type_var.get(), "auto")
+        if stype == "auto":
+            stype = "hls" if "m3u8" in url.lower() else "direct"
+        headers = {}
+        if ref:
+            headers["Referer"] = ref
+        job = {
+            "url": url,
+            "audioUrl": "",
+            "pageUrl": ref,
+            "filename": name,
+            "headers": headers,
+            "streamType": stype,
+            "subtitles": [],
+            "threads": int(self.cfg.get("threads", 24) or 24),
+            "max_height": self.quality_map.get(self.quality_var.get(), 0),
+            "output_dir": self.dir_var.get().strip() or download_engine.get_output_dir(self.cfg),
+        }
+        self.destroy()
+        self.on_submit(job)
+
+
+class SettingsDialog(tk.Toplevel):
+    def __init__(self, parent, cfg, on_saved):
+        super().__init__(parent)
+        self.cfg = dict(cfg)
+        self.on_saved = on_saved
+        self.title("Cài đặt StreamSniffer")
+        self.configure(bg=BG_CARD)
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        w, h = 540, 405
+        px = parent.winfo_rootx() + max(20, (parent.winfo_width() - w) // 2)
+        py = parent.winfo_rooty() + max(20, (parent.winfo_height() - h) // 2)
+        self.geometry(f"{w}x{h}+{px}+{py}")
+
+        container = tk.Frame(self, bg=BG_CARD, padx=22, pady=18)
+        container.pack(fill="both", expand=True)
+
+        tk.Label(
+            container,
+            text="Cài đặt tải xuống & Công cụ",
+            fg=TEXT_PRIMARY,
+            bg=BG_CARD,
+            font=(FONT_FAMILY, 13, "bold"),
+            anchor="w",
+        ).pack(fill="x", pady=(0, 14))
+
+        # Output dir
+        tk.Label(container, text="Thư mục lưu mặc định", fg=TEXT_SECONDARY, bg=BG_CARD, font=(FONT_FAMILY, 9, "bold"), anchor="w").pack(fill="x")
+        d_row = tk.Frame(container, bg=BG_CARD)
+        d_row.pack(fill="x", pady=(4, 10))
+        self.out_var = tk.StringVar(value=download_engine.get_output_dir(self.cfg))
+        tk.Entry(
+            d_row,
+            textvariable=self.out_var,
+            bg=BG_INPUT,
+            fg=TEXT_PRIMARY,
+            insertbackground=TEXT_PRIMARY,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BG_BORDER,
+            font=(FONT_FAMILY, 9),
+        ).pack(side="left", fill="x", expand=True, ipady=6)
+        tk.Button(
+            d_row,
+            text="Chọn...",
+            command=self._pick_out,
+            bg=BG_BTN,
+            fg=TEXT_PRIMARY,
+            relief="flat",
+            padx=12,
+            cursor="hand2",
+        ).pack(side="left", padx=(8, 0), ipady=3)
+
+        # Quality + threads
+        mid_row = tk.Frame(container, bg=BG_CARD)
+        mid_row.pack(fill="x", pady=(4, 10))
+
+        q_col = tk.Frame(mid_row, bg=BG_CARD)
+        q_col.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        tk.Label(q_col, text="Chất lượng HLS mặc định", fg=TEXT_SECONDARY, bg=BG_CARD, font=(FONT_FAMILY, 9, "bold"), anchor="w").pack(fill="x")
+        self.q_map = {
+            "Gốc (Tốt nhất)": 0,
+            "2K (1440p)": 1440,
+            "Full HD (1080p)": 1080,
+            "HD (720p)": 720,
+            "SD (480p)": 480,
+        }
+        cur_mh = int(self.cfg.get("max_height", 0) or 0)
+        self.q_var = tk.StringVar(value=next((k for k, v in self.q_map.items() if v == cur_mh), "Gốc (Tốt nhất)"))
+        ttk.Combobox(q_col, textvariable=self.q_var, values=list(self.q_map.keys()), state="readonly").pack(fill="x", pady=(4, 0))
+
+        th_col = tk.Frame(mid_row, bg=BG_CARD)
+        th_col.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        tk.Label(th_col, text="Số luồng tải đồng thời", fg=TEXT_SECONDARY, bg=BG_CARD, font=(FONT_FAMILY, 9, "bold"), anchor="w").pack(fill="x")
+        self.threads_var = tk.StringVar(value=str(int(self.cfg.get("threads", 24) or 24)))
+        ttk.Combobox(th_col, textvariable=self.threads_var, values=["8", "16", "24", "32"], state="readonly").pack(fill="x", pady=(4, 0))
+
+        # FFmpeg path
+        tk.Label(container, text="Đường dẫn FFmpeg (để trống = tự tìm)", fg=TEXT_SECONDARY, bg=BG_CARD, font=(FONT_FAMILY, 9, "bold"), anchor="w").pack(fill="x", pady=(4, 0))
+        f_row = tk.Frame(container, bg=BG_CARD)
+        f_row.pack(fill="x", pady=(4, 12))
+        self.ffmpeg_var = tk.StringVar(value=self.cfg.get("ffmpeg_path", ""))
+        tk.Entry(
+            f_row,
+            textvariable=self.ffmpeg_var,
+            bg=BG_INPUT,
+            fg=TEXT_PRIMARY,
+            insertbackground=TEXT_PRIMARY,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BG_BORDER,
+            font=(FONT_FAMILY, 9),
+        ).pack(side="left", fill="x", expand=True, ipady=6)
+        tk.Button(
+            f_row,
+            text="Chọn...",
+            command=self._pick_ffmpeg,
+            bg=BG_BTN,
+            fg=TEXT_PRIMARY,
+            relief="flat",
+            padx=12,
+            cursor="hand2",
+        ).pack(side="left", padx=(8, 0), ipady=3)
+
+        # Auto open checkbox
+        self.auto_open_var = tk.BooleanVar(value=bool(self.cfg.get("auto_open", False)))
+        tk.Checkbutton(
+            container,
+            text="Tự động mở file sau khi tải hoàn tất",
+            variable=self.auto_open_var,
+            bg=BG_CARD,
+            fg=TEXT_PRIMARY,
+            selectcolor=BG_INPUT,
+            activebackground=BG_CARD,
+            activeforeground=TEXT_PRIMARY,
+            font=(FONT_FAMILY, 9),
+        ).pack(anchor="w", pady=(2, 16))
+
+        # Bottom buttons
+        btn_row = tk.Frame(container, bg=BG_CARD)
+        btn_row.pack(fill="x")
+        tk.Button(
+            btn_row,
+            text="Dọn thư mục tạm",
+            command=self._clean_temp,
+            bg=BG_BTN,
+            fg=TEXT_SECONDARY,
+            relief="flat",
+            padx=12,
+            pady=6,
+            cursor="hand2",
+        ).pack(side="left")
+
+        tk.Button(
+            btn_row,
+            text="Lưu cài đặt",
+            command=self._save,
+            bg=ACCENT_ORANGE,
+            fg="#FFFFFF",
+            activebackground=ACCENT_ORANGE_HOVER,
+            activeforeground="#FFFFFF",
+            relief="flat",
+            font=(FONT_FAMILY, 10, "bold"),
+            padx=18,
+            pady=6,
+            cursor="hand2",
+        ).pack(side="right")
+        tk.Button(
+            btn_row,
+            text="Huỷ",
+            command=self.destroy,
+            bg=BG_BTN,
+            fg=TEXT_SECONDARY,
+            relief="flat",
+            padx=14,
+            pady=6,
+            cursor="hand2",
+        ).pack(side="right", padx=(0, 8))
+
+    def _pick_out(self):
+        chosen = filedialog.askdirectory(parent=self, initialdir=self.out_var.get() or BASE_DIR)
+        if chosen:
+            self.out_var.set(chosen)
+
+    def _pick_ffmpeg(self):
+        chosen = filedialog.askopenfilename(parent=self, title="Chọn ffmpeg.exe")
+        if chosen:
+            self.ffmpeg_var.set(chosen)
+
+    def _clean_temp(self):
+        removed = download_engine.cleanup_stale_temp_dirs(self.out_var.get().strip() or None)
+        messagebox.showinfo("Dọn dẹp hoàn tất", f"Đã dọn {removed} mục tạm còn sót lại.", parent=self)
+
+    def _save(self):
+        out_dir = self.out_var.get().strip()
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+            self.cfg["output_dir"] = out_dir
+        self.cfg["max_height"] = self.q_map.get(self.q_var.get(), 0)
+        try:
+            self.cfg["threads"] = int(self.threads_var.get())
+        except Exception:
+            self.cfg["threads"] = 24
+        self.cfg["ffmpeg_path"] = self.ffmpeg_var.get().strip()
+        self.cfg["auto_open"] = bool(self.auto_open_var.get())
+        download_engine.save_config(self.cfg)
+        self.destroy()
+        self.on_saved(self.cfg)
+
+
+class DownloadItem:
+    def __init__(self, job: dict, item_id: str = None, restored: dict = None):
+        self.id = item_id or uuid.uuid4().hex[:10]
+        self.job = dict(job)
+        self.url = self.job.get("url", "")
+        self.page_url = self.job.get("pageUrl") or self.job.get("headers", {}).get("Referer", "")
+        self.stream_type = self.job.get("streamType", "direct")
+        self.is_hls = self.stream_type in ("hls", "mpd") or "m3u8" in self.url.lower()
+        raw_name = self.job.get("filename") or f"video_{int(time.time())}"
+        self.stem, self.final_name, self.staging_name = download_engine.resolve_output_names(raw_name, self.url, self.is_hls)
+        self.out_dir = self.job.get("output_dir") or download_engine.get_output_dir()
+        self.out_file = os.path.join(self.out_dir, self.final_name)
+        self.staging_file = os.path.join(self.out_dir, self.staging_name)
+
+        self.badge = extract_format_badge(self.final_name, self.url, self.stream_type)
+        self.category = detect_category(self.final_name, self.url, self.stream_type)
+        self.domain = extract_domain(self.page_url, self.url)
+        self.threads = int(self.job.get("threads", 24) or 24)
+        self.resumable = True
+
+        self.status = "queued"  # queued, downloading, paused, completed, error, cancelled
+        self.status_text = "Đang chờ"
+        self.pct = 0.0
+        self.downloaded_mb = 0.0
+        self.total_mb = 0.0
+        self.speed_mb = 0.0
+        self.eta_sec = -1
+        self.detail = "Đang chuẩn bị..."
+        self.sub_files = []
+        self.created_at = time.time()
+
+        self.cancel_event = threading.Event()
+        self.pause_event = threading.Event()  # set = paused, clear = running
+        self.worker_thread = None
+
+        if restored:
+            self.out_file = restored.get("out_file") or self.out_file
+            self.out_dir = os.path.dirname(self.out_file) or self.out_dir
+            self.final_name = os.path.basename(self.out_file) or self.final_name
+            self.badge = extract_format_badge(self.final_name, self.url, self.stream_type)
+            self.category = restored.get("category") or detect_category(self.final_name, self.url, self.stream_type)
+            self.status = restored.get("status", "completed")
+            size_bytes = restored.get("size_bytes", 0)
+            if not size_bytes and os.path.exists(self.out_file):
+                try:
+                    size_bytes = os.path.getsize(self.out_file)
+                except Exception:
+                    size_bytes = 0
+            self.total_mb = size_bytes / (1024.0 * 1024.0) if size_bytes else float(restored.get("total_mb", 0.0))
+            self.downloaded_mb = self.total_mb if self.status == "completed" else float(restored.get("downloaded_mb", 0.0))
+            self.pct = 100.0 if self.status == "completed" else float(restored.get("pct", 0.0))
+            self.status_text = "Hoàn tất" if self.status == "completed" else ("Tạm dừng" if self.status == "paused" else "Lỗi")
+            self.detail = restored.get("detail", "Hoàn tất")
+            self.sub_files = restored.get("sub_files", [])
+
+    def to_record(self) -> dict:
+        size_bytes = 0
+        if self.status == "completed" and os.path.exists(self.out_file):
+            try:
+                size_bytes = os.path.getsize(self.out_file)
+            except Exception:
+                size_bytes = 0
+        elif self.total_mb > 0:
+            size_bytes = int(self.total_mb * 1024 * 1024)
+        return {
+            "id": self.id,
+            "job": self.job,
+            "out_file": self.out_file,
+            "url": self.url,
+            "pageUrl": self.page_url,
+            "category": self.category,
+            "status": "paused" if self.status == "downloading" else self.status,
+            "pct": self.pct,
+            "downloaded_mb": self.downloaded_mb,
+            "total_mb": self.total_mb,
+            "size_bytes": size_bytes,
+            "detail": self.detail,
+            "sub_files": self.sub_files,
+        }
+
+
+class StreamSnifferApp:
+    def __init__(self, root: tk.Tk, initial_job_file: str = None):
+        self.root = root
+        self.cfg = download_engine.load_config()
+        self.items: list[DownloadItem] = []
+        self.selected_id: str | None = None
+        self.active_filter = ("scope", "all")  # ("scope", ...) or ("cat", ...)
+        self.search_var = tk.StringVar()
+        self.search_var.trace_add("write", lambda *_: self._refresh_list_structure())
+
+        self.ui_queue: queue.Queue = queue.Queue()
+        self.row_widgets: dict[str, dict] = {}
+        self.nav_buttons: dict[tuple[str, str], dict] = {}
+        self.speed_history: list[float] = [0.0] * 36
+        self.ipc_port = DEFAULT_PORT
+        self.ctx_item_id: str | None = None
+        self._running = True
+
+        self._configure_ttk()
+        self._build_window()
+        self._build_context_menu()
+        self._load_history()
+        self._start_ipc_server()
+
+        download_engine.cleanup_stale_temp_dirs(download_engine.get_output_dir(self.cfg))
+
+        if initial_job_file and os.path.exists(initial_job_file):
+            try:
+                with open(initial_job_file, "r", encoding="utf-8") as f:
+                    job = json.load(f)
+                os.remove(initial_job_file)
+                self.enqueue_job(job)
+            except Exception:
+                pass
+
+        self._refresh_list_structure()
+        self._refresh_counts_and_nav()
+        self._refresh_detail_panel()
+        self._poll_ui_queue()
+        self._tick_sparkline()
+
+        self.root.bind("<Control-f>", self._focus_search)
+        self.root.bind("<Control-F>", self._focus_search)
+        self.root.bind("<Delete>", self._on_delete_key)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _configure_ttk(self):
         style = ttk.Style()
         try:
             style.theme_use("clam")
         except Exception:
             pass
-
         style.configure(
-            "Treeview",
-            background="#161922",
-            foreground="#f2f4f8",
-            fieldbackground="#161922",
-            borderwidth=0,
-            rowheight=32,
-            font=("Segoe UI", 10),
+            "TCombobox",
+            fieldbackground=BG_INPUT,
+            background=BG_BTN,
+            foreground=TEXT_PRIMARY,
+            bordercolor=BG_BORDER,
+            arrowcolor=TEXT_SECONDARY,
         )
         style.configure(
-            "Treeview.Heading",
-            background="#1f2430",
-            foreground="#8e96a6",
+            "Dark.Vertical.TScrollbar",
+            background=BG_BTN,
+            troughcolor=BG_APP,
+            bordercolor=BG_APP,
+            arrowcolor=TEXT_MUTED,
+        )
+
+    def _build_window(self):
+        self.root.title("StreamSniffer — Trình quản lý tải xuống")
+        self.root.configure(bg=BG_APP)
+        self.root.geometry("1180x720")
+        self.root.minsize(960, 600)
+
+        # Root container: top content + bottom statusbar
+        main_wrap = tk.Frame(self.root, bg=BG_APP)
+        main_wrap.pack(fill="both", expand=True)
+
+        # ── Left Sidebar ──────────────────────────────────────────────
+        self.sidebar = tk.Frame(main_wrap, bg=BG_SIDEBAR, width=224, highlightthickness=1, highlightbackground=BG_BORDER)
+        self.sidebar.pack(side="left", fill="y")
+        self.sidebar.pack_propagate(False)
+        self._build_sidebar()
+
+        # ── Right Main Workspace ──────────────────────────────────────
+        self.workspace = tk.Frame(main_wrap, bg=BG_APP)
+        self.workspace.pack(side="left", fill="both", expand=True)
+        self._build_workspace()
+
+        # ── Bottom Status Bar ─────────────────────────────────────────
+        self.statusbar = tk.Frame(self.root, bg=BG_SIDEBAR, height=28, highlightthickness=1, highlightbackground=BG_BORDER)
+        self.statusbar.pack(side="bottom", fill="x")
+        self.statusbar.pack_propagate(False)
+        self._build_statusbar()
+
+    def _build_sidebar(self):
+        # Brand header
+        brand = tk.Frame(self.sidebar, bg=BG_SIDEBAR, padx=14, pady=14)
+        brand.pack(fill="x")
+
+        logo_box = tk.Canvas(brand, width=32, height=32, bg=BG_SIDEBAR, highlightthickness=0)
+        logo_box.pack(side="left")
+        logo_box.create_oval(2, 2, 30, 30, fill=ACCENT_ORANGE, outline="")
+        logo_box.create_text(16, 16, text="↓", fill="#FFFFFF", font=(FONT_FAMILY, 13, "bold"))
+
+        title_col = tk.Frame(brand, bg=BG_SIDEBAR, padx=10)
+        title_col.pack(side="left", fill="x")
+        tk.Label(title_col, text="StreamSniffer", fg=TEXT_PRIMARY, bg=BG_SIDEBAR, font=(FONT_FAMILY, 11, "bold"), anchor="w").pack(fill="x")
+        tk.Label(title_col, text="Download Manager", fg=TEXT_MUTED, bg=BG_SIDEBAR, font=(FONT_FAMILY, 8), anchor="w").pack(fill="x")
+
+        # Primary CTA button "+ Thêm link mới"
+        cta_wrap = tk.Frame(self.sidebar, bg=BG_SIDEBAR, padx=14, pady=4)
+        cta_wrap.pack(fill="x")
+        self.add_btn = tk.Button(
+            cta_wrap,
+            text="+  Thêm link mới",
+            command=self._open_add_dialog,
+            bg=ACCENT_ORANGE,
+            fg="#FFFFFF",
+            activebackground=ACCENT_ORANGE_HOVER,
+            activeforeground="#FFFFFF",
             relief="flat",
-            font=("Segoe UI", 9, "bold"),
-        )
-        style.map(
-            "Treeview",
-            background=[("selected", "#1e3a6d")],
-            foreground=[("selected", "#ffffff")],
-        )
-
-    def _build_ui(self):
-        # Top: Paste URL bar
-        top_frame = tk.Frame(self.root, bg="#161922", padx=14, pady=12)
-        top_frame.pack(fill=tk.X, padx=12, pady=(12, 6))
-
-        tk.Label(
-            top_frame,
-            text="Link URL",
-            bg="#161922",
-            fg="#8e96a6",
-            font=("Segoe UI", 9, "bold"),
-        ).pack(side=tk.LEFT, padx=(0, 8))
-
-        self.url_var = tk.StringVar()
-        self.url_entry = tk.Entry(
-            top_frame,
-            textvariable=self.url_var,
-            bg="#1f2430",
-            fg="#f2f4f8",
-            insertbackground="#2d7bff",
-            relief=tk.FLAT,
-            font=("Segoe UI", 10),
-        )
-        self.url_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=6, padx=(0, 8))
-        self.url_entry.bind("<Return>", lambda _e: self._on_manual_add())
-
-        tk.Label(
-            top_frame,
-            text="Tên file",
-            bg="#161922",
-            fg="#8e96a6",
-            font=("Segoe UI", 9),
-        ).pack(side=tk.LEFT, padx=(0, 6))
-
-        self.name_var = tk.StringVar()
-        self.name_entry = tk.Entry(
-            top_frame,
-            textvariable=self.name_var,
-            width=22,
-            bg="#1f2430",
-            fg="#f2f4f8",
-            insertbackground="#2d7bff",
-            relief=tk.FLAT,
-            font=("Segoe UI", 10),
-        )
-        self.name_entry.pack(side=tk.LEFT, ipady=6, padx=(0, 10))
-
-        tk.Button(
-            top_frame,
-            text="⬇ Tải xuống",
-            command=self._on_manual_add,
-            bg="#2d7bff",
-            fg="#ffffff",
-            activebackground="#4289ff",
-            relief=tk.FLAT,
-            font=("Segoe UI", 9, "bold"),
-            padx=16,
-            pady=6,
+            font=(FONT_FAMILY, 10, "bold"),
+            pady=8,
             cursor="hand2",
-        ).pack(side=tk.LEFT)
+        )
+        self.add_btn.pack(fill="x")
 
-        # Settings bar
-        cfg_frame = tk.Frame(self.root, bg="#0b0d12", padx=14, pady=6)
-        cfg_frame.pack(fill=tk.X)
+        # Scrollable / stacked navigation sections
+        nav_area = tk.Frame(self.sidebar, bg=BG_SIDEBAR, padx=10, pady=10)
+        nav_area.pack(fill="both", expand=True)
 
-        self.path_var = tk.StringVar(value=f"Lưu tại: {get_output_dir(self.cfg)}")
+        self._add_nav_section(nav_area, "TẢI XUỐNG")
+        self._add_nav_item(nav_area, "scope", "all", "◫", "Tất cả")
+        self._add_nav_item(nav_area, "scope", "downloading", "↓", "Đang tải")
+        self._add_nav_item(nav_area, "scope", "completed", "✓", "Hoàn tất")
+        self._add_nav_item(nav_area, "scope", "incomplete", "⏸", "Chưa xong")
+
+        self._add_nav_section(nav_area, "DANH MỤC", top_pad=12)
+        self._add_nav_item(nav_area, "cat", "video", "🎬", "Video")
+        self._add_nav_item(nav_area, "cat", "audio", "♪", "Nhạc")
+        self._add_nav_item(nav_area, "cat", "document", "📄", "Tài liệu")
+        self._add_nav_item(nav_area, "cat", "archive", "🗜", "File nén")
+        self._add_nav_item(nav_area, "cat", "other", "📦", "Khác")
+
+        self._add_nav_section(nav_area, "CÔNG CỤ", top_pad=12)
+
+        ext_btn = tk.Frame(nav_area, bg=BG_SIDEBAR, padx=8, pady=6, cursor="hand2")
+        ext_btn.pack(fill="x", pady=1)
+        dot = tk.Label(ext_btn, text="●", fg=COLOR_GREEN, bg=BG_SIDEBAR, font=(FONT_FAMILY, 8))
+        dot.pack(side="left", padx=(0, 6))
+        ext_lbl = tk.Label(ext_btn, text="Tiện ích trình duyệt", fg=TEXT_SECONDARY, bg=BG_SIDEBAR, font=(FONT_FAMILY, 9), anchor="w")
+        ext_lbl.pack(side="left", fill="x", expand=True)
+        for w in (ext_btn, dot, ext_lbl):
+            w.bind("<Button-1>", lambda _e: self._show_extension_info())
+
+        cfg_btn = tk.Frame(nav_area, bg=BG_SIDEBAR, padx=8, pady=6, cursor="hand2")
+        cfg_btn.pack(fill="x", pady=1)
+        cfg_ico = tk.Label(cfg_btn, text="⚙", fg=TEXT_MUTED, bg=BG_SIDEBAR, font=(FONT_FAMILY, 9))
+        cfg_ico.pack(side="left", padx=(0, 7))
+        cfg_lbl = tk.Label(cfg_btn, text="Cài đặt", fg=TEXT_SECONDARY, bg=BG_SIDEBAR, font=(FONT_FAMILY, 9), anchor="w")
+        cfg_lbl.pack(side="left", fill="x", expand=True)
+        for w in (cfg_btn, cfg_ico, cfg_lbl):
+            w.bind("<Button-1>", lambda _e: self._open_settings_dialog())
+
+        # Bottom-left live speed sparkline card
+        spark_card = tk.Frame(self.sidebar, bg=BG_CARD, padx=12, pady=10, highlightthickness=1, highlightbackground=BG_BORDER)
+        spark_card.pack(side="bottom", fill="x", padx=12, pady=12)
+
+        spark_top = tk.Frame(spark_card, bg=BG_CARD)
+        spark_top.pack(fill="x")
+        tk.Label(spark_top, text="TỐC ĐỘ", fg=TEXT_MUTED, bg=BG_CARD, font=(FONT_FAMILY, 8, "bold")).pack(side="left")
+        self.spark_speed_lbl = tk.Label(spark_top, text="0 B/s", fg=ACCENT_ORANGE, bg=BG_CARD, font=(FONT_FAMILY, 9, "bold"))
+        self.spark_speed_lbl.pack(side="right")
+
+        self.spark_canvas = tk.Canvas(spark_card, width=176, height=44, bg=BG_CARD, highlightthickness=0)
+        self.spark_canvas.pack(fill="x", pady=(6, 0))
+
+    def _add_nav_section(self, parent, title: str, top_pad: int = 4):
         tk.Label(
-            cfg_frame,
-            textvariable=self.path_var,
-            bg="#0b0d12",
-            fg="#8e96a6",
-            font=("Segoe UI", 9),
+            parent,
+            text=title,
+            fg=TEXT_MUTED,
+            bg=BG_SIDEBAR,
+            font=(FONT_FAMILY, 8, "bold"),
             anchor="w",
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+            padx=8,
+        ).pack(fill="x", pady=(top_pad, 4))
 
-        tk.Button(
-            cfg_frame,
-            text="Đổi thư mục",
-            command=self._choose_folder,
-            bg="#1f2430",
-            fg="#6ea8ff",
-            relief=tk.FLAT,
-            font=("Segoe UI", 9, "bold"),
-            padx=10,
-            pady=3,
-            cursor="hand2",
-        ).pack(side=tk.LEFT, padx=(8, 8))
+    def _add_nav_item(self, parent, kind: str, key: str, icon: str, label: str):
+        row = tk.Frame(parent, bg=BG_SIDEBAR, padx=8, pady=5, cursor="hand2")
+        row.pack(fill="x", pady=1)
 
-        tk.Label(
-            cfg_frame,
-            text="Chất lượng:",
-            bg="#0b0d12",
-            fg="#8e96a6",
-            font=("Segoe UI", 9),
-        ).pack(side=tk.LEFT, padx=(4, 4))
+        ico_lbl = tk.Label(row, text=icon, fg=TEXT_MUTED, bg=BG_SIDEBAR, font=(FONT_FAMILY, 9), width=2)
+        ico_lbl.pack(side="left")
+        txt_lbl = tk.Label(row, text=label, fg=TEXT_SECONDARY, bg=BG_SIDEBAR, font=(FONT_FAMILY, 9), anchor="w")
+        txt_lbl.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        cnt_lbl = tk.Label(row, text="0", fg=TEXT_MUTED, bg=BG_PILL_MUTED, font=(FONT_FAMILY, 8, "bold"), padx=6, pady=1)
+        cnt_lbl.pack(side="right")
 
-        self._quality_map = {
-            "Tốt nhất (4K/2K)": 0,
-            "Tối đa 2K (1440p)": 1440,
-            "Tối đa 1080p": 1080,
-            "Tối đa 720p": 720,
-            "Tối đa 480p": 480,
+        for widget in (row, ico_lbl, txt_lbl, cnt_lbl):
+            widget.bind("<Button-1>", lambda _e, k=kind, v=key: self._set_filter(k, v))
+
+        self.nav_buttons[(kind, key)] = {
+            "row": row,
+            "ico": ico_lbl,
+            "txt": txt_lbl,
+            "cnt": cnt_lbl,
+            "label": label,
         }
-        cur_mh = int(self.cfg.get("max_height", 0))
-        cur_q_label = next(
-            (k for k, v in self._quality_map.items() if v == cur_mh),
-            "Tốt nhất (4K/2K)",
+
+    def _build_workspace(self):
+        # 1. Header bar: Title + count + search bar
+        top_bar = tk.Frame(self.workspace, bg=BG_APP, padx=18, pady=14)
+        top_bar.pack(fill="x")
+
+        title_wrap = tk.Frame(top_bar, bg=BG_APP)
+        title_wrap.pack(side="left")
+        self.header_title = tk.Label(title_wrap, text="Tất cả tải xuống", fg=TEXT_PRIMARY, bg=BG_APP, font=(FONT_FAMILY, 15, "bold"))
+        self.header_title.pack(side="left")
+        self.header_count = tk.Label(
+            title_wrap,
+            text="0 tệp",
+            fg=TEXT_SECONDARY,
+            bg=BG_PILL_MUTED,
+            font=(FONT_FAMILY, 8, "bold"),
+            padx=8,
+            pady=2,
         )
-        self.quality_var = tk.StringVar(value=cur_q_label)
-        quality_cb = ttk.Combobox(
-            cfg_frame,
-            textvariable=self.quality_var,
-            values=list(self._quality_map.keys()),
-            width=16,
-            state="readonly",
+        self.header_count.pack(side="left", padx=(10, 0), pady=(3, 0))
+
+        # Search bar on right
+        search_box = tk.Frame(top_bar, bg=BG_CARD, padx=10, pady=5, highlightthickness=1, highlightbackground=BG_BORDER)
+        search_box.pack(side="right")
+        tk.Label(search_box, text="🔍", fg=TEXT_MUTED, bg=BG_CARD, font=(FONT_FAMILY, 9)).pack(side="left", padx=(0, 6))
+        self.search_entry = tk.Entry(
+            search_box,
+            textvariable=self.search_var,
+            bg=BG_CARD,
+            fg=TEXT_PRIMARY,
+            insertbackground=TEXT_PRIMARY,
+            relief="flat",
+            font=(FONT_FAMILY, 9),
+            width=30,
         )
-        quality_cb.pack(side=tk.LEFT, padx=(0, 8))
-        quality_cb.bind("<<ComboboxSelected>>", lambda _e: self._save_ui_settings())
+        self.search_entry.pack(side="left")
+        tk.Label(search_box, text="Ctrl+F", fg=TEXT_MUTED, bg=BG_PILL_MUTED, font=(FONT_FAMILY, 7, "bold"), padx=5, pady=1).pack(side="left", padx=(6, 0))
 
-        tk.Label(
-            cfg_frame,
-            text="Luồng:",
-            bg="#0b0d12",
-            fg="#8e96a6",
-            font=("Segoe UI", 9),
-        ).pack(side=tk.LEFT, padx=(4, 4))
+        # 2. Action Toolbar
+        toolbar = tk.Frame(self.workspace, bg=BG_APP, padx=18, pady=4)
+        toolbar.pack(fill="x")
 
-        self.threads_var = tk.StringVar(value=str(self.cfg.get("threads", 24)))
-        threads_cb = ttk.Combobox(
-            cfg_frame,
-            textvariable=self.threads_var,
-            values=["8", "16", "24", "32"],
-            width=4,
-            state="readonly",
-        )
-        threads_cb.pack(side=tk.LEFT, padx=(0, 10))
-        threads_cb.bind("<<ComboboxSelected>>", lambda _e: self._save_ui_settings())
+        self._make_toolbar_btn(toolbar, "▶  Tiếp tục", self._action_resume_selected)
+        self._make_toolbar_btn(toolbar, "⏸  Tạm dừng", self._action_pause_selected)
+        self._make_toolbar_btn(toolbar, "🗑  Xoá", lambda: self._action_delete_selected(delete_files=True), fg=COLOR_RED)
+        self._make_toolbar_btn(toolbar, "📂  Mở thư mục", self._action_open_selected_folder)
 
-        self.auto_open_var = tk.BooleanVar(value=bool(self.cfg.get("auto_open", True)))
-        tk.Checkbutton(
-            cfg_frame,
-            text="Tự mở khi xong",
-            variable=self.auto_open_var,
-            command=self._save_ui_settings,
-            bg="#0b0d12",
-            fg="#cbd5e1",
-            selectcolor="#1f2430",
-            activebackground="#0b0d12",
-            activeforeground="#ffffff",
-            font=("Segoe UI", 9),
-        ).pack(side=tk.LEFT)
+        tk.Frame(toolbar, bg=BG_BORDER, width=1, height=22).pack(side="left", padx=8)
 
-        # Download table
-        table_frame = tk.Frame(self.root, bg="#0b0d12", padx=12)
-        table_frame.pack(fill=tk.BOTH, expand=True)
+        self._make_toolbar_btn(toolbar, "▶  Tải tất cả", self._action_resume_all)
+        self._make_toolbar_btn(toolbar, "⏹  Dừng tất cả", self._action_pause_all)
+        self._make_toolbar_btn(toolbar, "🧹  Dọn hoàn tất", self._action_clear_completed, side="right")
 
-        cols = ("name", "status", "progress", "speed", "detail")
-        self.tree = ttk.Treeview(table_frame, columns=cols, show="headings", selectmode="browse")
-        self.tree.heading("name", text="Tên file")
-        self.tree.heading("status", text="Trạng thái")
-        self.tree.heading("progress", text="Tiến độ")
-        self.tree.heading("speed", text="Tốc độ")
-        self.tree.heading("detail", text="Dung lượng / Chi tiết")
+        # 3. Table container
+        table_card = tk.Frame(self.workspace, bg=BG_SIDEBAR, highlightthickness=1, highlightbackground=BG_BORDER)
+        table_card.pack(fill="both", expand=True, padx=18, pady=(8, 10))
 
-        self.tree.column("name", width=290, anchor="w")
-        self.tree.column("status", width=110, anchor="center")
-        self.tree.column("progress", width=145, anchor="center")
-        self.tree.column("speed", width=95, anchor="center")
-        self.tree.column("detail", width=240, anchor="w")
+        # Column headers
+        hdr = tk.Frame(table_card, bg="#151821", height=34)
+        hdr.pack(fill="x")
+        hdr.pack_propagate(False)
+        self._configure_grid_cols(hdr)
 
-        vsb = ttk.Scrollbar(table_frame, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=vsb.set)
-        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        vsb.pack(side=tk.RIGHT, fill=tk.Y)
+        cols = [
+            (0, "TÊN TỆP", "w", (14, 6)),
+            (1, "KÍCH THƯỚC", "e", (6, 10)),
+            (2, "TIẾN ĐỘ", "w", (10, 10)),
+            (3, "TỐC ĐỘ", "e", (6, 10)),
+            (4, "CÒN LẠI", "e", (6, 10)),
+            (5, "TRẠNG THÁI", "center", (6, 12)),
+        ]
+        for idx, text, anchor, pad in cols:
+            tk.Label(
+                hdr,
+                text=text,
+                fg=TEXT_MUTED,
+                bg="#151821",
+                font=(FONT_FAMILY, 8, "bold"),
+                anchor=anchor,
+                padx=pad[0],
+            ).grid(row=0, column=idx, sticky="ew", pady=7)
 
-        self.tree.bind("<Double-1>", lambda _e: self._open_selected_file())
-        self.tree.bind("<<TreeviewSelect>>", lambda _e: self._refresh_idm_panel())
+        tk.Frame(table_card, bg=BG_BORDER, height=1).pack(fill="x")
 
-        # IDM-Style Live Progress Panel
-        idm_frame = tk.Frame(
-            self.root,
-            bg="#161922",
-            padx=14,
-            pady=10,
-            highlightbackground="#242936",
+        # Scrollable rows body
+        body_wrap = tk.Frame(table_card, bg=BG_SIDEBAR)
+        body_wrap.pack(fill="both", expand=True)
+
+        self.rows_canvas = tk.Canvas(body_wrap, bg=BG_SIDEBAR, highlightthickness=0)
+        self.rows_scrollbar = ttk.Scrollbar(body_wrap, orient="vertical", command=self.rows_canvas.yview, style="Dark.Vertical.TScrollbar")
+        self.rows_inner = tk.Frame(self.rows_canvas, bg=BG_SIDEBAR)
+
+        self.rows_window_id = self.rows_canvas.create_window((0, 0), window=self.rows_inner, anchor="nw")
+        self.rows_canvas.configure(yscrollcommand=self.rows_scrollbar.set)
+
+        self.rows_canvas.pack(side="left", fill="both", expand=True)
+        self.rows_scrollbar.pack(side="right", fill="y")
+
+        self.rows_inner.bind("<Configure>", lambda _e: self.rows_canvas.configure(scrollregion=self.rows_canvas.bbox("all")))
+        self.rows_canvas.bind("<Configure>", lambda e: self.rows_canvas.itemconfigure(self.rows_window_id, width=e.width))
+        self.rows_canvas.bind_all("<MouseWheel>", self._on_mousewheel)
+
+        # 4. Selected item detail card
+        self.detail_card = tk.Frame(self.workspace, bg=BG_CARD, padx=16, pady=12, highlightthickness=1, highlightbackground=BG_BORDER)
+        self.detail_card.pack(fill="x", padx=18, pady=(0, 12))
+        self._build_detail_card()
+
+    def _configure_grid_cols(self, frame):
+        frame.grid_columnconfigure(0, weight=5, minsize=280)
+        frame.grid_columnconfigure(1, weight=2, minsize=125)
+        frame.grid_columnconfigure(2, weight=3, minsize=175)
+        frame.grid_columnconfigure(3, weight=1, minsize=95)
+        frame.grid_columnconfigure(4, weight=1, minsize=75)
+        frame.grid_columnconfigure(5, weight=2, minsize=115)
+
+    def _make_toolbar_btn(self, parent, text, cmd, fg=TEXT_PRIMARY, side="left"):
+        btn = tk.Button(
+            parent,
+            text=text,
+            command=cmd,
+            bg=BG_CARD,
+            fg=fg,
+            activebackground=BG_BTN_HOVER,
+            activeforeground=fg,
+            relief="flat",
             highlightthickness=1,
-        )
-        idm_frame.pack(fill=tk.X, padx=12, pady=(8, 6))
-
-        idm_top = tk.Frame(idm_frame, bg="#161922")
-        idm_top.pack(fill=tk.X)
-
-        self.idm_title_var = tk.StringVar(value="Chưa có tác vụ nào đang chọn")
-        tk.Label(
-            idm_top,
-            textvariable=self.idm_title_var,
-            bg="#161922",
-            fg="#f2f4f8",
-            font=("Segoe UI", 10, "bold"),
-            anchor="w",
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-        self.idm_status_var = tk.StringVar(value="")
-        tk.Label(
-            idm_top,
-            textvariable=self.idm_status_var,
-            bg="#161922",
-            fg="#6ea8ff",
-            font=("Segoe UI", 9, "bold"),
-            anchor="e",
-        ).pack(side=tk.RIGHT)
-
-        # Graphical IDM Progress Bar Canvas
-        self.pbar_canvas = tk.Canvas(
-            idm_frame,
-            height=22,
-            bg="#1f2430",
-            highlightthickness=0,
-        )
-        self.pbar_canvas.pack(fill=tk.X, pady=(8, 8))
-        self.pbar_canvas.bind("<Configure>", lambda _e: self._draw_progress_bar())
-        self._bar_pct = 0.0
-        self._bar_color = "#2d7bff"
-
-        # Real-time IDM stats row
-        idm_stats = tk.Frame(idm_frame, bg="#161922")
-        idm_stats.pack(fill=tk.X)
-
-        self.idm_speed_var = tk.StringVar(value="Tốc độ: 0.0 MB/s")
-        self.idm_size_var = tk.StringVar(value="Đã tải: 0.0 MB")
-        self.idm_eta_var = tk.StringVar(value="Còn lại: --:--")
-        self.idm_detail_var = tk.StringVar(value="")
-
-        tk.Label(
-            idm_stats,
-            textvariable=self.idm_speed_var,
-            bg="#161922",
-            fg="#6ea8ff",
-            font=("Segoe UI", 9, "bold"),
-            width=20,
-            anchor="w",
-        ).pack(side=tk.LEFT)
-
-        tk.Label(
-            idm_stats,
-            textvariable=self.idm_size_var,
-            bg="#161922",
-            fg="#cbd5e1",
-            font=("Segoe UI", 9),
-            width=18,
-            anchor="w",
-        ).pack(side=tk.LEFT)
-
-        tk.Label(
-            idm_stats,
-            textvariable=self.idm_eta_var,
-            bg="#161922",
-            fg="#fbbf24",
-            font=("Segoe UI", 9),
-            width=16,
-            anchor="w",
-        ).pack(side=tk.LEFT)
-
-        tk.Label(
-            idm_stats,
-            textvariable=self.idm_detail_var,
-            bg="#161922",
-            fg="#8e96a6",
-            font=("Segoe UI", 9),
-            anchor="e",
-        ).pack(side=tk.RIGHT, fill=tk.X, expand=True)
-
-        # Bottom action buttons
-        bot_frame = tk.Frame(self.root, bg="#0b0d12", padx=12, pady=10)
-        bot_frame.pack(fill=tk.X)
-
-        self.pause_btn = tk.Button(
-            bot_frame,
-            text="⏸ Tạm dừng",
-            command=self._toggle_pause_resume,
-            bg="#2d7bff",
-            fg="#ffffff",
-            relief=tk.FLAT,
-            font=("Segoe UI", 9, "bold"),
-            padx=12,
+            highlightbackground=BG_BORDER,
+            font=(FONT_FAMILY, 9),
+            padx=11,
             pady=5,
             cursor="hand2",
         )
-        self.pause_btn.pack(side=tk.LEFT, padx=(0, 8))
+        btn.pack(side=side, padx=(0, 6) if side == "left" else (6, 0))
+        return btn
 
-        btn_specs = [
-            ("▶ Mở phim", self._open_selected_file, "#22c55e", "#042611"),
-            ("Mở thư mục", self._open_selected_folder, "#1f2430", "#e2e8f0"),
-            ("Hủy", self._cancel_selected, "#f59e0b", "#2a1602"),
-            ("Xóa", self._delete_selected, "#ef4444", "#ffffff"),
-            ("Dọn danh sách", self._clear_finished, "#1f2430", "#8e96a6"),
+    def _build_detail_card(self):
+        top = tk.Frame(self.detail_card, bg=BG_CARD)
+        top.pack(fill="x")
+
+        left_info = tk.Frame(top, bg=BG_CARD)
+        left_info.pack(side="left", fill="x", expand=True)
+
+        self.det_badge = RoundedBadge(left_info, text="MP4", fg="#38BDF8", bg="#13293D", font_size=8)
+        self.det_badge.pack(side="left", padx=(0, 10))
+
+        title_stack = tk.Frame(left_info, bg=BG_CARD)
+        title_stack.pack(side="left", fill="x", expand=True)
+        self.det_title = tk.Label(title_stack, text="Chưa chọn tệp nào", fg=TEXT_PRIMARY, bg=BG_CARD, font=(FONT_FAMILY, 10, "bold"), anchor="w")
+        self.det_title.pack(fill="x")
+        self.det_url = tk.Label(title_stack, text="Chọn một tệp ở danh sách trên hoặc bấm '+ Thêm link mới'", fg=TEXT_MUTED, bg=BG_CARD, font=(FONT_FAMILY, 8), anchor="w")
+        self.det_url.pack(fill="x")
+
+        right_btns = tk.Frame(top, bg=BG_CARD)
+        right_btns.pack(side="right")
+        self._make_detail_btn(right_btns, "Mở file", self._action_open_selected_file)
+        self._make_detail_btn(right_btns, "Thư mục", self._action_open_selected_folder)
+        self._make_detail_btn(right_btns, "Sao chép link", self._action_copy_selected_link)
+
+        # Progress bar
+        prog_row = tk.Frame(self.detail_card, bg=BG_CARD, pady=9)
+        prog_row.pack(fill="x")
+        self.det_bar = tk.Canvas(prog_row, height=7, bg="#1F2937", highlightthickness=0)
+        self.det_bar.pack(side="left", fill="x", expand=True)
+        self.det_bar.bind("<Configure>", lambda _e: self._redraw_detail_bar())
+        self.det_pct_lbl = tk.Label(prog_row, text="0.0%", fg=COLOR_GREEN, bg=BG_CARD, font=(FONT_FAMILY, 9, "bold"), width=7, anchor="e")
+        self.det_pct_lbl.pack(side="right", padx=(10, 0))
+
+        # 6 stats row
+        stats = tk.Frame(self.detail_card, bg=BG_CARD)
+        stats.pack(fill="x")
+        for i in range(6):
+            stats.grid_columnconfigure(i, weight=1)
+
+        self.det_stats = {}
+        stat_defs = [
+            ("downloaded", "ĐÃ TẢI"),
+            ("speed", "TỐC ĐỘ"),
+            ("eta", "CÒN LẠI"),
+            ("connections", "KẾT NỐI"),
+            ("resumable", "TẢI TIẾP"),
+            ("save_dir", "LƯU TẠI"),
         ]
-        for text, cmd, bg, fg in btn_specs:
-            tk.Button(
-                bot_frame,
-                text=text,
-                command=cmd,
-                bg=bg,
-                fg=fg,
-                relief=tk.FLAT,
-                font=("Segoe UI", 9, "bold"),
-                padx=12,
-                pady=5,
-                cursor="hand2",
-            ).pack(side=tk.LEFT, padx=(0, 8))
+        for idx, (key, title) in enumerate(stat_defs):
+            box = tk.Frame(stats, bg=BG_CARD)
+            box.grid(row=0, column=idx, sticky="w", padx=(0, 12))
+            tk.Label(box, text=title, fg=TEXT_MUTED, bg=BG_CARD, font=(FONT_FAMILY, 7, "bold"), anchor="w").pack(anchor="w")
+            val_lbl = tk.Label(box, text="—", fg=TEXT_PRIMARY, bg=BG_CARD, font=(FONT_FAMILY, 9, "bold"), anchor="w")
+            val_lbl.pack(anchor="w", pady=(1, 0))
+            if key == "save_dir":
+                val_lbl.configure(cursor="hand2", fg=TEXT_SECONDARY)
+                val_lbl.bind("<Button-1>", lambda _e: self._action_open_selected_folder())
+            self.det_stats[key] = val_lbl
 
-        self.footer_var = tk.StringVar(value="Sẵn sàng nhận link từ trình duyệt hoặc dán trực tiếp ở trên.")
-        tk.Label(
-            bot_frame,
-            textvariable=self.footer_var,
-            bg="#0b0d12",
-            fg="#8e96a6",
-            font=("Segoe UI", 9),
-            anchor="e",
-        ).pack(side=tk.RIGHT, fill=tk.X, expand=True)
+    def _make_detail_btn(self, parent, text, cmd):
+        tk.Button(
+            parent,
+            text=text,
+            command=cmd,
+            bg=BG_BTN,
+            fg=TEXT_PRIMARY,
+            activebackground=BG_BTN_HOVER,
+            activeforeground=TEXT_PRIMARY,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=BG_BORDER,
+            font=(FONT_FAMILY, 8, "bold"),
+            padx=10,
+            pady=4,
+            cursor="hand2",
+        ).pack(side="left", padx=(6, 0))
 
-    def _draw_progress_bar(self):
-        c = self.pbar_canvas
-        c.delete("all")
-        w = max(c.winfo_width(), 10)
-        h = max(c.winfo_height(), 20)
-        pct = max(0.0, min(100.0, self._bar_pct))
-        fill_w = int(w * (pct / 100.0))
-        if fill_w > 0:
-            c.create_rectangle(0, 0, fill_w, h, fill=self._bar_color, width=0)
-        c.create_text(
-            w // 2,
-            h // 2,
-            text=f"{pct:.1f}%",
-            fill="#ffffff",
-            font=("Segoe UI", 9, "bold"),
+    def _build_statusbar(self):
+        left = tk.Frame(self.statusbar, bg=BG_SIDEBAR, padx=14)
+        left.pack(side="left", fill="y")
+        self.status_lbl = tk.Label(left, text="Sẵn sàng", fg=TEXT_SECONDARY, bg=BG_SIDEBAR, font=(FONT_FAMILY, 8))
+        self.status_lbl.pack(side="left")
+        self.status_speed_lbl = tk.Label(left, text="", fg=ACCENT_ORANGE, bg=BG_SIDEBAR, font=(FONT_FAMILY, 8, "bold"))
+        self.status_speed_lbl.pack(side="left", padx=(14, 0))
+
+        right = tk.Frame(self.statusbar, bg=BG_SIDEBAR, padx=14)
+        right.pack(side="right", fill="y")
+        self.ext_status_lbl = tk.Label(right, text="● Tiện ích: Đã kết nối", fg=COLOR_GREEN, bg=BG_SIDEBAR, font=(FONT_FAMILY, 8))
+        self.ext_status_lbl.pack(side="right")
+
+    def _build_context_menu(self):
+        self.ctx_menu = tk.Menu(
+            self.root,
+            tearoff=0,
+            bg="#181C26",
+            fg=TEXT_PRIMARY,
+            activebackground=ACCENT_ORANGE,
+            activeforeground="#FFFFFF",
+            borderwidth=1,
+            relief="solid",
+            font=(FONT_FAMILY, 9),
         )
+        self.ctx_menu.add_command(label="Mở file", command=self._ctx_open_file)
+        self.ctx_menu.add_command(label="Mở thư mục chứa", command=self._ctx_open_folder)
+        self.ctx_menu.add_separator()
+        self.ctx_menu.add_command(label="Tiếp tục", command=self._ctx_resume)
+        self.ctx_menu.add_command(label="Tạm dừng", command=self._ctx_pause)
+        self.ctx_menu.add_command(label="Tải lại từ đầu", command=self._ctx_restart)
+        self.ctx_menu.add_separator()
+        self.ctx_menu.add_command(label="Sao chép link", command=self._ctx_copy_link)
+        self.ctx_menu.add_command(label="Mở trang nguồn", command=self._ctx_open_source)
+        self.ctx_menu.add_separator()
+        self.ctx_menu.add_command(label="Xoá khỏi danh sách", foreground=COLOR_RED, activeforeground="#FFFFFF", command=lambda: self._ctx_delete(delete_files=False))
+        self.ctx_menu.add_command(label="Xoá kèm file", foreground=COLOR_RED, activeforeground="#FFFFFF", command=lambda: self._ctx_delete(delete_files=True))
 
-    def _sync_pause_button(self, rec):
-        if rec and rec.get("status") == "running" and rec["pause_event"].is_set():
-            self.pause_btn.config(text="▶ Tiếp tục", bg="#22c55e", fg="#042611")
-        elif rec and rec.get("status") == "error" and rec.get("job", {}).get("url"):
-            self.pause_btn.config(text="🔄 Tải lại", bg="#22c55e", fg="#042611")
-        else:
-            self.pause_btn.config(text="⏸ Tạm dừng", bg="#2d7bff", fg="#ffffff")
+    # ── Navigation & Filtering ────────────────────────────────────────
+    def _set_filter(self, kind: str, value: str):
+        self.active_filter = (kind, value)
+        self._refresh_counts_and_nav()
+        self._refresh_list_structure()
 
-    def _refresh_idm_panel(self):
-        _, rec = self._get_selected_rec()
-        self._sync_pause_button(rec)
-        if not rec:
-            self.idm_title_var.set("Chưa có tác vụ nào đang chọn")
-            self.idm_status_var.set("")
-            self.idm_speed_var.set("Tốc độ: 0.0 MB/s")
-            self.idm_size_var.set("Đã tải: 0.0 MB")
-            self.idm_eta_var.set("Còn lại: --:--")
-            self.idm_detail_var.set("")
-            self._bar_pct = 0.0
-            self._bar_color = "#2d7bff"
-            self._draw_progress_bar()
-            return
+    def _item_matches_filter(self, item: DownloadItem, kind: str, value: str) -> bool:
+        if kind == "scope":
+            if value == "all":
+                return True
+            if value == "downloading":
+                return item.status in ("downloading", "queued")
+            if value == "completed":
+                return item.status == "completed"
+            if value == "incomplete":
+                return item.status in ("paused", "error")
+        elif kind == "cat":
+            return item.category == value
+        return True
 
-        is_paused = rec.get("status") == "running" and rec["pause_event"].is_set()
-        self.idm_title_var.set(f"{rec['filename']}.mp4")
-        self.idm_status_var.set("Tạm dừng" if is_paused else rec.get("status_label", rec.get("status", "")))
-        speed = 0.0 if is_paused else rec.get("speed_mb", 0.0)
-        dl_mb = rec.get("downloaded_mb", 0.0)
-        eta = rec.get("eta_sec")
-        pct = rec.get("pct", 0.0)
+    def _filtered_items(self) -> list[DownloadItem]:
+        kind, val = self.active_filter
+        q = self.search_var.get().strip().lower()
+        result = []
+        for item in self.items:
+            if not self._item_matches_filter(item, kind, val):
+                continue
+            if q:
+                hay = f"{item.final_name} {item.url} {item.page_url} {item.domain}".lower()
+                if q not in hay:
+                    continue
+            result.append(item)
+        return result
 
-        self.idm_speed_var.set(f"Tốc độ: {speed:.2f} MB/s" if speed > 0 else "Tốc độ: -")
-        self.idm_size_var.set(f"Đã tải: {dl_mb:.1f} MB")
-        if not is_paused and eta is not None and eta > 0 and rec.get("status") == "running":
-            self.idm_eta_var.set(f"Còn lại: {format_duration(eta)}")
-        elif rec.get("status") == "done":
-            self.idm_eta_var.set("Còn lại: 00:00")
-        else:
-            self.idm_eta_var.set("Còn lại: --:--")
-        self.idm_detail_var.set(rec.get("detail", ""))
-
-        self._bar_pct = pct
-        if rec.get("status") == "done":
-            self._bar_color = "#22c55e"
-        elif rec.get("status") == "error":
-            self._bar_color = "#ef4444"
-        elif is_paused:
-            self._bar_color = "#f59e0b"
-        else:
-            self._bar_color = "#2d7bff"
-        self._draw_progress_bar()
-
-    def _save_ui_settings(self):
-        self.cfg["auto_open"] = bool(self.auto_open_var.get())
-        self.cfg["max_height"] = self._quality_map.get(self.quality_var.get(), 0)
-        try:
-            self.cfg["threads"] = int(self.threads_var.get())
-        except ValueError:
-            self.cfg["threads"] = 24
-        save_config(self.cfg)
-
-    def _choose_folder(self):
-        cur = get_output_dir(self.cfg)
-        chosen = filedialog.askdirectory(initialdir=cur, title="Chọn thư mục lưu phim")
-        if chosen:
-            self.cfg["output_dir"] = os.path.abspath(chosen)
-            save_config(self.cfg)
-            self.path_var.set(f"Lưu tại: {self.cfg['output_dir']}")
-            self.footer_var.set(f"Đã đổi thư mục lưu: {self.cfg['output_dir']}")
-
-    def _on_manual_add(self):
-        url = self.url_var.get().strip()
-        if not url:
-            messagebox.showwarning("Thiếu URL", "Hãy dán link .m3u8 hoặc .mp4 vào ô URL.")
-            return
-        name = self.name_var.get().strip() or f"video_{int(time.time())}"
-        stream_type = "HLS" if ".m3u8" in url.lower() else "HTTP"
-        self.url_var.set("")
-        self.name_var.set("")
-        self.add_download_job(
-            {
-                "url": url,
-                "filename": name,
-                "streamType": stream_type,
-                "headers": {},
-                "subtitles": [],
-            }
-        )
-
-    def add_download_job(self, job):
-        filename = sanitize_filename(job.get("filename", "video"))
-        item_id = f"job_{int(time.time() * 1000)}_{len(self.jobs)}"
-        cancel_event = threading.Event()
-        pause_event = threading.Event()
-        sub_tag = " (+sub)" if job.get("subtitles") else ""
-
-        self.tree.insert(
-            "",
-            0,
-            iid=item_id,
-            values=(f"{filename}.mp4{sub_tag}", "Đang chờ...", make_text_bar(0.0), "-", "Đang khởi tạo"),
-        )
-
-        rec = {
-            "id": item_id,
-            "job": job,
-            "filename": filename,
-            "out_file": os.path.join(get_output_dir(self.cfg), f"{filename}.mp4"),
-            "status": "running",
-            "status_label": "Đang khởi tạo",
-            "pct": 0.0,
-            "downloaded_mb": 0.0,
-            "speed_mb": 0.0,
-            "eta_sec": None,
-            "detail": "Đang kết nối...",
-            "cancel_event": cancel_event,
-            "pause_event": pause_event,
+    def _refresh_counts_and_nav(self):
+        counts = {
+            ("scope", "all"): len(self.items),
+            ("scope", "downloading"): sum(1 for x in self.items if x.status in ("downloading", "queued")),
+            ("scope", "completed"): sum(1 for x in self.items if x.status == "completed"),
+            ("scope", "incomplete"): sum(1 for x in self.items if x.status in ("paused", "error")),
+            ("cat", "video"): sum(1 for x in self.items if x.category == "video"),
+            ("cat", "audio"): sum(1 for x in self.items if x.category == "audio"),
+            ("cat", "document"): sum(1 for x in self.items if x.category == "document"),
+            ("cat", "archive"): sum(1 for x in self.items if x.category == "archive"),
+            ("cat", "other"): sum(1 for x in self.items if x.category == "other"),
         }
-        self.jobs[item_id] = rec
-        self.tree.selection_set(item_id)
-        self._refresh_idm_panel()
-        self.footer_var.set(f"Đang tải: {filename}.mp4")
 
-        t = threading.Thread(target=self._worker, args=(item_id,), daemon=True)
-        rec["thread"] = t
-        t.start()
+        title_map = {
+            ("scope", "all"): "Tất cả tải xuống",
+            ("scope", "downloading"): "Đang tải xuống",
+            ("scope", "completed"): "Đã hoàn tất",
+            ("scope", "incomplete"): "Chưa hoàn thành",
+            ("cat", "video"): "Danh mục: Video",
+            ("cat", "audio"): "Danh mục: Nhạc",
+            ("cat", "document"): "Danh mục: Tài liệu",
+            ("cat", "archive"): "Danh mục: File nén",
+            ("cat", "other"): "Danh mục: Khác",
+        }
+        self.header_title.configure(text=title_map.get(self.active_filter, "Tất cả tải xuống"))
 
-    def _worker(self, item_id):
-        rec = self.jobs[item_id]
-        job = dict(rec["job"])
-        job["threads"] = int(self.cfg.get("threads", 24))
-        job.setdefault("max_height", int(self.cfg.get("max_height", 0)))
-        cancel_event = rec["cancel_event"]
-        pause_event = rec["pause_event"]
+        for key, widgets in self.nav_buttons.items():
+            is_active = key == self.active_filter
+            bg = "#1D222D" if is_active else BG_SIDEBAR
+            fg_txt = ACCENT_ORANGE if is_active else TEXT_SECONDARY
+            fg_ico = ACCENT_ORANGE if is_active else TEXT_MUTED
+            cnt_bg = ACCENT_ORANGE_SOFT if is_active else BG_PILL_MUTED
+            cnt_fg = ACCENT_ORANGE if is_active else TEXT_MUTED
+            widgets["row"].configure(bg=bg)
+            widgets["ico"].configure(bg=bg, fg=fg_ico)
+            widgets["txt"].configure(bg=bg, fg=fg_txt, font=(FONT_FAMILY, 9, "bold" if is_active else "normal"))
+            widgets["cnt"].configure(text=str(counts.get(key, 0)), bg=cnt_bg, fg=cnt_fg)
 
-        def on_progress(pct, downloaded_mb, speed_mb, detail, status, eta_sec=None):
-            self.ui_queue.put(
-                ("progress", item_id, status, pct, downloaded_mb, speed_mb, detail, eta_sec)
-            )
+    # ── Table Rendering (In-Place Updates) ────────────────────────────
+    def _refresh_list_structure(self):
+        for child in self.rows_inner.winfo_children():
+            child.destroy()
+        self.row_widgets.clear()
 
-        try:
-            out_file, saved_subs = run_download_job(
-                job, progress_cb=on_progress, cancel_event=cancel_event, pause_event=pause_event
-            )
-            size_mb = os.path.getsize(out_file) / (1024 * 1024) if os.path.exists(out_file) else 0
-            sub_info = f" + {len(saved_subs)} sub" if saved_subs else ""
-            self.ui_queue.put(
-                ("done", item_id, out_file, size_mb, f"{size_mb:.1f} MB{sub_info}")
-            )
-        except Exception as e:
-            if cancel_event.is_set():
-                self.ui_queue.put(("cancelled", item_id))
-            else:
-                self.ui_queue.put(("error", item_id, str(e)))
+        visible = self._filtered_items()
+        self.header_count.configure(text=f"{len(visible)} tệp")
 
-    def _poll_queue(self):
-        selected_iid, _ = self._get_selected_rec()
-        need_panel_refresh = False
-
-        try:
-            while True:
-                msg = self.ui_queue.get_nowait()
-                kind = msg[0]
-                if kind == "add_job":
-                    self.add_download_job(msg[1])
-                    self._bring_to_front()
-                elif kind == "focus":
-                    self._bring_to_front()
-                elif kind == "progress":
-                    _, item_id, status, pct, dl_mb, speed_mb, detail, eta_sec = msg
-                    rec = self.jobs.get(item_id)
-                    if rec:
-                        is_paused = rec["pause_event"].is_set()
-                        is_deleting = rec.get("delete_after_cancel")
-                        rec["status_label"] = "Đang xóa..." if is_deleting else ("Tạm dừng" if is_paused else status)
-                        rec["pct"] = pct
-                        rec["downloaded_mb"] = dl_mb
-                        rec["speed_mb"] = 0.0 if (is_paused or is_deleting) else speed_mb
-                        rec["detail"] = detail
-                        rec["eta_sec"] = None if (is_paused or is_deleting) else eta_sec
-                    if self.tree.exists(item_id):
-                        vals = list(self.tree.item(item_id, "values"))
-                        vals[1] = rec["status_label"] if rec else status
-                        vals[2] = make_text_bar(pct)
-                        vals[3] = "-" if (rec and (rec["pause_event"].is_set() or rec.get("delete_after_cancel"))) or speed_mb <= 0 else f"{speed_mb:5.2f} MB/s"
-                        vals[4] = detail
-                        self.tree.item(item_id, values=vals)
-                    if item_id == selected_iid:
-                        need_panel_refresh = True
-                elif kind == "done":
-                    _, item_id, out_file, size_mb, detail = msg
-                    rec = self.jobs.get(item_id)
-                    if rec:
-                        rec["status"] = "done"
-                        rec["status_label"] = "Hoàn tất"
-                        rec["pct"] = 100.0
-                        rec["downloaded_mb"] = size_mb
-                        rec["speed_mb"] = 0.0
-                        rec["eta_sec"] = 0
-                        rec["detail"] = detail
-                        rec["out_file"] = out_file
-                    if self.tree.exists(item_id):
-                        vals = list(self.tree.item(item_id, "values"))
-                        vals[1], vals[2], vals[3], vals[4] = "Hoàn tất", make_text_bar(100.0), "-", detail
-                        self.tree.item(item_id, values=vals)
-                    self.footer_var.set(f"Hoàn tất: {os.path.basename(out_file)}")
-                    self._save_history()
-                    if item_id == selected_iid:
-                        need_panel_refresh = True
-                    if self.auto_open_var.get() and os.path.isfile(out_file):
-                        self._open_path(out_file)
-                elif kind == "cancelled":
-                    _, item_id = msg
-                    rec = self.jobs.get(item_id)
-                    self._cleanup_job_disk_files(rec)
-                    if rec and rec.get("delete_after_cancel"):
-                        if self.tree.exists(item_id):
-                            self.tree.delete(item_id)
-                        self.jobs.pop(item_id, None)
-                        self.footer_var.set("Đã dừng và xóa sạch file đang tải dở!")
-                        need_panel_refresh = True
-                    else:
-                        if rec:
-                            rec["status"] = "error"
-                            rec["status_label"] = "Đã hủy"
-                            rec["speed_mb"] = 0.0
-                            rec["pct"] = 0.0
-                            rec["detail"] = "Đã hủy & tự xóa file tạm"
-                        if self.tree.exists(item_id):
-                            vals = list(self.tree.item(item_id, "values"))
-                            vals[1], vals[2], vals[3], vals[4] = "Đã hủy", make_text_bar(0.0), "-", "Đã hủy & tự xóa file tạm"
-                            self.tree.item(item_id, values=vals)
-                        self.footer_var.set("Đã hủy tải và tự xóa sạch file tạm.")
-                        if item_id == selected_iid:
-                            need_panel_refresh = True
-                    self._save_history()
-                elif kind == "error":
-                    _, item_id, err = msg
-                    rec = self.jobs.get(item_id)
-                    if rec:
-                        rec["status"] = "error"
-                        rec["status_label"] = "Lỗi"
-                        rec["speed_mb"] = 0.0
-                        rec["detail"] = err
-                    if self.tree.exists(item_id):
-                        vals = list(self.tree.item(item_id, "values"))
-                        vals[1], vals[3], vals[4] = "Lỗi", "-", err[:70]
-                        self.tree.item(item_id, values=vals)
-                    self.footer_var.set(f"Lỗi: {err[:80]}")
-                    self._save_history()
-                    if item_id == selected_iid:
-                        need_panel_refresh = True
-        except queue.Empty:
-            pass
-
-        if need_panel_refresh:
-            self._refresh_idm_panel()
-        self.root.after(100, self._poll_queue)
-
-    def _cleanup_job_disk_files(self, rec):
-        if not rec:
+        if not visible:
+            empty = tk.Frame(self.rows_inner, bg=BG_SIDEBAR, pady=60)
+            empty.pack(fill="both", expand=True)
+            tk.Label(empty, text="Chưa có tệp tải xuống nào", fg=TEXT_SECONDARY, bg=BG_SIDEBAR, font=(FONT_FAMILY, 11, "bold")).pack()
+            tk.Label(
+                empty,
+                text="Bấm '+ Thêm link mới' hoặc tải trực tiếp từ extension StreamSniffer trên Chrome / Cốc Cốc",
+                fg=TEXT_MUTED,
+                bg=BG_SIDEBAR,
+                font=(FONT_FAMILY, 9),
+            ).pack(pady=(6, 0))
             return
-        out_file = rec.get("out_file")
-        candidates = []
-        if out_file:
-            base, _ = os.path.splitext(out_file)
-            candidates.extend([out_file, f"{base}.downloading.mp4", f"{base}.srt"])
-            for idx in range(2, 6):
-                candidates.append(f"{base}.{idx}.srt")
-        for p in candidates:
-            try:
-                if p and os.path.isfile(p):
-                    os.remove(p)
-            except Exception:
-                pass
 
-    def _bring_to_front(self):
+        if self.selected_id and not any(x.id == self.selected_id for x in visible):
+            self.selected_id = visible[0].id
+        elif not self.selected_id and visible:
+            self.selected_id = visible[0].id
+
+        for idx, item in enumerate(visible):
+            self._create_row_widget(item, idx)
+
+        self._refresh_detail_panel()
+
+    def _create_row_widget(self, item: DownloadItem, idx: int):
+        is_sel = item.id == self.selected_id
+        base_bg = BG_ROW_SELECTED if is_sel else (BG_ROW if idx % 2 == 0 else BG_ROW_ALT)
+
+        row = tk.Frame(self.rows_inner, bg=base_bg, pady=7, highlightthickness=1, highlightbackground=ACCENT_ORANGE if is_sel else BG_SIDEBAR)
+        row.pack(fill="x")
+        self._configure_grid_cols(row)
+
+        # Col 0: Format Badge + Name + Domain
+        col0 = tk.Frame(row, bg=base_bg, padx=12)
+        col0.grid(row=0, column=0, sticky="ew")
+
+        b_fg, b_bg = BADGE_COLORS.get(item.badge, ("#9CA3AF", "#222733"))
+        badge_lbl = tk.Label(col0, text=item.badge, fg=b_fg, bg=b_bg, font=(FONT_FAMILY, 7, "bold"), width=5, pady=3)
+        badge_lbl.pack(side="left", padx=(0, 10))
+
+        name_col = tk.Frame(col0, bg=base_bg)
+        name_col.pack(side="left", fill="x", expand=True)
+        name_lbl = tk.Label(name_col, text=item.final_name, fg=TEXT_PRIMARY, bg=base_bg, font=(FONT_FAMILY, 9, "bold"), anchor="w")
+        name_lbl.pack(fill="x")
+        dom_lbl = tk.Label(name_col, text=item.domain, fg=TEXT_MUTED, bg=base_bg, font=(FONT_FAMILY, 8), anchor="w")
+        dom_lbl.pack(fill="x")
+
+        # Col 1: Size
+        size_lbl = tk.Label(row, text="—", fg=TEXT_SECONDARY, bg=base_bg, font=(FONT_FAMILY, 9), anchor="e", padx=8)
+        size_lbl.grid(row=0, column=1, sticky="ew")
+
+        # Col 2: Progress bar + %
+        col2 = tk.Frame(row, bg=base_bg, padx=10)
+        col2.grid(row=0, column=2, sticky="ew")
+        bar_canvas = tk.Canvas(col2, height=6, width=105, bg="#1F2937", highlightthickness=0)
+        bar_canvas.pack(side="left", fill="x", expand=True)
+        pct_lbl = tk.Label(col2, text="0%", fg=TEXT_PRIMARY, bg=base_bg, font=(FONT_FAMILY, 8, "bold"), width=6, anchor="e")
+        pct_lbl.pack(side="right", padx=(8, 0))
+
+        # Col 3: Speed
+        speed_lbl = tk.Label(row, text="—", fg=TEXT_SECONDARY, bg=base_bg, font=(FONT_FAMILY, 9), anchor="e", padx=8)
+        speed_lbl.grid(row=0, column=3, sticky="ew")
+
+        # Col 4: ETA
+        eta_lbl = tk.Label(row, text="—", fg=TEXT_SECONDARY, bg=base_bg, font=(FONT_FAMILY, 9), anchor="e", padx=8)
+        eta_lbl.grid(row=0, column=4, sticky="ew")
+
+        # Col 5: Status Pill
+        col5 = tk.Frame(row, bg=base_bg, padx=10)
+        col5.grid(row=0, column=5, sticky="ew")
+        status_pill = tk.Label(col5, text="● Đang chờ", fg=TEXT_SECONDARY, bg=BG_GRAY_DARK, font=(FONT_FAMILY, 8, "bold"), padx=9, pady=3)
+        status_pill.pack(anchor="center")
+
+        sep = tk.Frame(self.rows_inner, bg=BG_BORDER, height=1)
+        sep.pack(fill="x")
+
+        widgets = {
+            "row": row,
+            "idx": idx,
+            "bg_widgets": [row, col0, name_col, name_lbl, dom_lbl, size_lbl, col2, pct_lbl, speed_lbl, eta_lbl, col5],
+            "name_lbl": name_lbl,
+            "dom_lbl": dom_lbl,
+            "size_lbl": size_lbl,
+            "bar_canvas": bar_canvas,
+            "pct_lbl": pct_lbl,
+            "speed_lbl": speed_lbl,
+            "eta_lbl": eta_lbl,
+            "status_pill": status_pill,
+        }
+        self.row_widgets[item.id] = widgets
+
+        clickable = widgets["bg_widgets"] + [badge_lbl, bar_canvas, status_pill]
+        for w in clickable:
+            w.bind("<Button-1>", lambda _e, iid=item.id: self._select_item(iid))
+            w.bind("<Double-Button-1>", lambda _e, iid=item.id: self._on_row_double_click(iid))
+            w.bind("<Button-3>", lambda e, iid=item.id: self._show_context_menu(e, iid))
+
+        self._update_row_visuals(item)
+
+    def _update_row_visuals(self, item: DownloadItem):
+        w = self.row_widgets.get(item.id)
+        if not w:
+            return
+
+        is_sel = item.id == self.selected_id
+        bg = BG_ROW_SELECTED if is_sel else (BG_ROW if w["idx"] % 2 == 0 else BG_ROW_ALT)
+        w["row"].configure(highlightbackground=ACCENT_ORANGE if is_sel else BG_SIDEBAR)
+        for bw in w["bg_widgets"]:
+            bw.configure(bg=bg)
+
+        # Size formatting
+        if item.status == "completed":
+            size_txt = format_mb_human(item.total_mb or item.downloaded_mb)
+        elif item.total_mb > 0:
+            size_txt = f"{format_mb_human(item.downloaded_mb)} / {format_mb_human(item.total_mb)}"
+        elif item.downloaded_mb > 0:
+            size_txt = format_mb_human(item.downloaded_mb)
+        else:
+            size_txt = "—"
+        w["size_lbl"].configure(text=size_txt)
+
+        # Progress bar
+        pct = max(0.0, min(100.0, item.pct))
+        bar = w["bar_canvas"]
+        w_cur = bar.winfo_width()
+        bw_px = w_cur if w_cur > 4 else 105
+        bar.delete("all")
+        fill_color = COLOR_GREEN
+        if item.status == "paused":
+            fill_color = COLOR_AMBER
+        elif item.status == "error":
+            fill_color = COLOR_RED
+        fill_w = int(bw_px * (pct / 100.0))
+        if fill_w > 0:
+            bar.create_rectangle(0, 0, fill_w, 6, fill=fill_color, outline="")
+
+        w["pct_lbl"].configure(text=f"{pct:.0f}%" if pct in (0.0, 100.0) else f"{pct:.1f}%")
+
+        # Speed & ETA
+        if item.status == "downloading":
+            w["speed_lbl"].configure(text=format_speed(item.speed_mb), fg=COLOR_GREEN if item.speed_mb > 0 else TEXT_SECONDARY)
+            w["eta_lbl"].configure(text=format_eta(item.eta_sec))
+        else:
+            w["speed_lbl"].configure(text="—", fg=TEXT_MUTED)
+            w["eta_lbl"].configure(text="—")
+
+        # Status pill
+        dl_label = f"● {item.status_text or 'Đang tải'}"
+        if len(dl_label) > 16:
+            dl_label = "● Đang tải"
+        pill_map = {
+            "completed": ("● Hoàn tất", COLOR_GREEN, COLOR_GREEN_DARK),
+            "downloading": (dl_label, COLOR_BLUE, COLOR_BLUE_DARK),
+            "paused": ("● Tạm dừng", COLOR_AMBER, COLOR_AMBER_DARK),
+            "error": ("● Lỗi", COLOR_RED, COLOR_RED_DARK),
+            "queued": ("● Đang chờ", TEXT_SECONDARY, BG_GRAY_DARK),
+            "cancelled": ("● Đã huỷ", TEXT_MUTED, BG_GRAY_DARK),
+        }
+        p_txt, p_fg, p_bg = pill_map.get(item.status, ("● Đang chờ", TEXT_SECONDARY, BG_GRAY_DARK))
+        w["status_pill"].configure(text=p_txt, fg=p_fg, bg=p_bg)
+
+    def _select_item(self, item_id: str):
+        old_id = self.selected_id
+        self.selected_id = item_id
+        if old_id:
+            old_item = self._find_item(old_id)
+            if old_item:
+                self._update_row_visuals(old_item)
+        new_item = self._find_item(item_id)
+        if new_item:
+            self._update_row_visuals(new_item)
+        self._refresh_detail_panel()
+
+    def _on_row_double_click(self, item_id: str):
+        item = self._find_item(item_id)
+        if not item:
+            return
+        if item.status == "completed":
+            open_path_in_os(item.out_file)
+        elif item.status in ("paused", "error"):
+            self._resume_item(item)
+
+    def _show_context_menu(self, event, item_id: str):
+        self._select_item(item_id)
+        self.ctx_item_id = item_id
         try:
-            self.root.deiconify()
-            self.root.lift()
-            self.root.attributes("-topmost", True)
-            self.root.after(200, lambda: self.root.attributes("-topmost", False))
+            self.ctx_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.ctx_menu.grab_release()
+
+    def _refresh_detail_panel(self):
+        item = self._find_item(self.selected_id) if self.selected_id else None
+        if not item:
+            self.det_badge.configure(text="FILE", fg=TEXT_MUTED, bg=BG_GRAY_DARK)
+            self.det_title.configure(text="Chưa chọn tệp nào")
+            self.det_url.configure(text="Chọn một tệp ở danh sách trên hoặc bấm '+ Thêm link mới'", fg=TEXT_MUTED)
+            self.det_pct_lbl.configure(text="0%")
+            for k in self.det_stats:
+                self.det_stats[k].configure(text="—")
+            self._redraw_detail_bar(0.0, COLOR_GREEN)
+            return
+
+        b_fg, b_bg = BADGE_COLORS.get(item.badge, ("#9CA3AF", "#222733"))
+        self.det_badge.configure(text=item.badge, fg=b_fg, bg=b_bg)
+        self.det_title.configure(text=item.final_name)
+        if item.status == "error" and item.detail:
+            err_preview = item.detail if len(item.detail) <= 115 else f"{item.detail[:112]}..."
+            self.det_url.configure(text=f"Lỗi: {err_preview}", fg=COLOR_RED)
+        else:
+            url_preview = item.url if len(item.url) <= 95 else f"{item.url[:92]}..."
+            self.det_url.configure(text=f"{item.domain}  •  {url_preview}", fg=TEXT_MUTED)
+
+        pct = max(0.0, min(100.0, item.pct))
+        self.det_pct_lbl.configure(text=f"{pct:.1f}%", fg=COLOR_AMBER if item.status == "paused" else (COLOR_RED if item.status == "error" else COLOR_GREEN))
+        bar_col = COLOR_AMBER if item.status == "paused" else (COLOR_RED if item.status == "error" else COLOR_GREEN)
+        self._redraw_detail_bar(pct, bar_col)
+
+        dl_str = format_mb_human(item.downloaded_mb)
+        tot_str = format_mb_human(item.total_mb) if item.total_mb > 0 else "?"
+        self.det_stats["downloaded"].configure(text=f"{dl_str} / {tot_str}" if item.status != "completed" else format_mb_human(item.total_mb or item.downloaded_mb))
+        self.det_stats["speed"].configure(text=format_speed(item.speed_mb) if item.status == "downloading" else "—")
+        self.det_stats["eta"].configure(text=format_eta(item.eta_sec) if item.status == "downloading" else "—")
+        self.det_stats["connections"].configure(text=f"{item.threads} luồng")
+        self.det_stats["resumable"].configure(text="Có (HLS)" if item.is_hls else "Có (Range)", fg=COLOR_GREEN)
+
+        save_dir = item.out_dir or os.path.dirname(item.out_file)
+        if len(save_dir) > 28:
+            save_dir = "..." + save_dir[-25:]
+        self.det_stats["save_dir"].configure(text=save_dir)
+
+    def _redraw_detail_bar(self, pct: float = None, color: str = None):
+        if pct is None:
+            item = self._find_item(self.selected_id) if self.selected_id else None
+            pct = item.pct if item else 0.0
+            color = COLOR_AMBER if (item and item.status == "paused") else (COLOR_RED if (item and item.status == "error") else COLOR_GREEN)
+        self.det_bar.delete("all")
+        w = max(self.det_bar.winfo_width(), 100)
+        fill_w = int(w * (max(0.0, min(100.0, pct)) / 100.0))
+        if fill_w > 0:
+            self.det_bar.create_rectangle(0, 0, fill_w, 7, fill=color, outline="")
+
+    # ── Job Queue & Download Execution ────────────────────────────────
+    def _find_item(self, item_id: str | None) -> DownloadItem | None:
+        if not item_id:
+            return None
+        for x in self.items:
+            if x.id == item_id:
+                return x
+        return None
+
+    def enqueue_job(self, job: dict):
+        if not job.get("url"):
+            return
+        if "threads" not in job:
+            job["threads"] = int(self.cfg.get("threads", 24) or 24)
+        if "max_height" not in job:
+            job["max_height"] = int(self.cfg.get("max_height", 0) or 0)
+        if "output_dir" not in job:
+            job["output_dir"] = download_engine.get_output_dir(self.cfg)
+
+        item = DownloadItem(job)
+        self.items.insert(0, item)
+        self.selected_id = item.id
+        self._save_history()
+        self._refresh_counts_and_nav()
+        self._refresh_list_structure()
+        self._start_worker(item)
+
+    def _start_worker(self, item: DownloadItem):
+        item.cancel_event.clear()
+        item.pause_event.clear()  # clear = running, set = paused
+        item.status = "downloading"
+        item.status_text = "Đang tải"
+        item.speed_mb = 0.0
+        item.eta_sec = -1
+
+        def progress_cb(pct=0.0, downloaded_mb=0.0, speed_mb=0.0, detail="", status="downloading", eta_sec=-1, total_mb=0.0):
+            self.ui_queue.put(("progress", item.id, {
+                "pct": pct,
+                "downloaded_mb": downloaded_mb,
+                "total_mb": total_mb,
+                "speed_mb": speed_mb,
+                "detail": detail,
+                "status": status,
+                "eta_sec": eta_sec,
+            }))
+
+        def runner():
+            try:
+                out_file, subs = download_engine.run_download_job(
+                    item.job,
+                    progress_cb=progress_cb,
+                    cancel_event=item.cancel_event,
+                    pause_event=item.pause_event,
+                )
+                size_mb = 0.0
+                if out_file and os.path.exists(out_file):
+                    size_mb = os.path.getsize(out_file) / (1024.0 * 1024.0)
+                self.ui_queue.put(("done", item.id, {
+                    "out_file": out_file,
+                    "sub_files": subs or [],
+                    "total_mb": size_mb,
+                }))
+            except Exception as exc:
+                if item.cancel_event.is_set():
+                    self.ui_queue.put(("cancelled", item.id, {}))
+                else:
+                    self.ui_queue.put(("error", item.id, {"detail": str(exc)}))
+
+        t = threading.Thread(target=runner, daemon=True)
+        item.worker_thread = t
+        t.start()
+        self._update_row_visuals(item)
+        self._refresh_counts_and_nav()
+        self._refresh_detail_panel()
+
+    def _pause_item(self, item: DownloadItem):
+        if item.status == "downloading":
+            item.pause_event.set()
+            item.status = "paused"
+            item.status_text = "Tạm dừng"
+            item.speed_mb = 0.0
+            self._update_row_visuals(item)
+            self._refresh_counts_and_nav()
+            self._refresh_detail_panel()
+            self._save_history()
+
+    def _resume_item(self, item: DownloadItem):
+        if item.status == "paused" and item.worker_thread and item.worker_thread.is_alive():
+            item.pause_event.clear()
+            item.status = "downloading"
+            item.status_text = "Đang tải"
+            self._update_row_visuals(item)
+            self._refresh_counts_and_nav()
+            self._refresh_detail_panel()
+        elif item.status in ("paused", "error", "queued", "cancelled"):
+            self._start_worker(item)
+
+    def _restart_item(self, item: DownloadItem):
+        if item.status in ("downloading", "paused"):
+            item.cancel_event.set()
+            item.pause_event.clear()
+        self._cleanup_item_files(item, remove_final=True)
+        item.pct = 0.0
+        item.downloaded_mb = 0.0
+        item.total_mb = 0.0
+        item.speed_mb = 0.0
+        self._start_worker(item)
+
+    def _delete_item(self, item: DownloadItem, delete_files: bool = False):
+        if item.status in ("downloading", "paused"):
+            item.cancel_event.set()
+            item.pause_event.clear()
+
+        if delete_files or item.status != "completed":
+            self._cleanup_item_files(item, remove_final=delete_files)
+
+        self.items = [x for x in self.items if x.id != item.id]
+        if self.selected_id == item.id:
+            self.selected_id = self.items[0].id if self.items else None
+        self._save_history()
+        self._refresh_counts_and_nav()
+        self._refresh_list_structure()
+        self._refresh_detail_panel()
+
+    def _cleanup_item_files(self, item: DownloadItem, remove_final: bool = True):
+        def _do_clean():
+            time.sleep(0.15)
+            targets = [item.staging_file]
+            if remove_final:
+                targets.append(item.out_file)
+                targets.extend(item.sub_files or [])
+                stem = os.path.splitext(item.out_file)[0]
+                for ext in (".srt", ".vtt", ".ass"):
+                    targets.append(stem + ext)
+            for p in targets:
+                if p and os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except Exception:
+                        pass
+            download_engine.cleanup_stale_temp_dirs(item.out_dir)
+
+        threading.Thread(target=_do_clean, daemon=True).start()
+
+    # ── Toolbar & Context Actions ─────────────────────────────────────
+    def _action_resume_selected(self):
+        item = self._find_item(self.selected_id)
+        if item:
+            self._resume_item(item)
+
+    def _action_pause_selected(self):
+        item = self._find_item(self.selected_id)
+        if item:
+            self._pause_item(item)
+
+    def _action_delete_selected(self, delete_files: bool = False):
+        item = self._find_item(self.selected_id)
+        if not item:
+            return
+        if delete_files and item.status == "completed":
+            if not messagebox.askyesno("Xác nhận xoá", f"Xoá tệp '{item.final_name}' khỏi ổ cứng và danh sách?", parent=self.root):
+                return
+        self._delete_item(item, delete_files=delete_files)
+
+    def _action_open_selected_file(self):
+        item = self._find_item(self.selected_id)
+        if item and os.path.exists(item.out_file):
+            open_path_in_os(item.out_file)
+        else:
+            messagebox.showinfo("Chưa sẵn sàng", "Tệp chưa hoàn tất hoặc không còn trên ổ đĩa.", parent=self.root)
+
+    def _action_open_selected_folder(self):
+        item = self._find_item(self.selected_id)
+        if item:
+            reveal_in_folder(item.out_file, item.out_dir)
+        else:
+            open_path_in_os(download_engine.get_output_dir(self.cfg))
+
+    def _action_copy_selected_link(self):
+        item = self._find_item(self.selected_id)
+        if item and item.url:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(item.url)
+            self.status_lbl.configure(text=f"Đã sao chép link: {item.final_name}")
+
+    def _action_resume_all(self):
+        for item in self.items:
+            if item.status in ("paused", "queued", "error"):
+                self._resume_item(item)
+
+    def _action_pause_all(self):
+        for item in self.items:
+            if item.status == "downloading":
+                self._pause_item(item)
+
+    def _action_clear_completed(self):
+        self.items = [x for x in self.items if x.status != "completed"]
+        if self.selected_id and not self._find_item(self.selected_id):
+            self.selected_id = self.items[0].id if self.items else None
+        self._save_history()
+        self._refresh_counts_and_nav()
+        self._refresh_list_structure()
+        self._refresh_detail_panel()
+
+    # Context menu helpers
+    def _ctx_open_file(self):
+        item = self._find_item(self.ctx_item_id)
+        if item and os.path.exists(item.out_file):
+            open_path_in_os(item.out_file)
+
+    def _ctx_open_folder(self):
+        item = self._find_item(self.ctx_item_id)
+        if item:
+            reveal_in_folder(item.out_file, item.out_dir)
+
+    def _ctx_resume(self):
+        item = self._find_item(self.ctx_item_id)
+        if item:
+            self._resume_item(item)
+
+    def _ctx_pause(self):
+        item = self._find_item(self.ctx_item_id)
+        if item:
+            self._pause_item(item)
+
+    def _ctx_restart(self):
+        item = self._find_item(self.ctx_item_id)
+        if item:
+            self._restart_item(item)
+
+    def _ctx_copy_link(self):
+        item = self._find_item(self.ctx_item_id)
+        if item and item.url:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(item.url)
+            self.status_lbl.configure(text="Đã sao chép link vào clipboard")
+
+    def _ctx_open_source(self):
+        item = self._find_item(self.ctx_item_id)
+        if item:
+            target = item.page_url or item.url
+            if target.startswith(("http://", "https://")):
+                webbrowser.open(target)
+
+    def _ctx_delete(self, delete_files: bool):
+        item = self._find_item(self.ctx_item_id)
+        if not item:
+            return
+        if delete_files and item.status == "completed":
+            if not messagebox.askyesno("Xoá kèm file", f"Xoá vĩnh viễn tệp '{item.final_name}' trên đĩa?", parent=self.root):
+                return
+        self._delete_item(item, delete_files=delete_files)
+
+    # ── UI Queue, Sparkline & Events ──────────────────────────────────
+    def _poll_ui_queue(self):
+        changed_nav = False
+        selected_dirty = False
+        while True:
+            try:
+                kind, item_id, data = self.ui_queue.get_nowait()
+            except queue.Empty:
+                break
+
+            item = self._find_item(item_id)
+            if not item:
+                continue
+
+            if kind == "progress":
+                item.pct = float(data.get("pct", item.pct) or 0.0)
+                item.downloaded_mb = float(data.get("downloaded_mb", item.downloaded_mb) or 0.0)
+                explicit_total = float(data.get("total_mb", 0.0) or 0.0)
+                if explicit_total > 0:
+                    item.total_mb = explicit_total
+                elif item.pct > 2.0 and item.downloaded_mb > 0:
+                    item.total_mb = item.downloaded_mb / (item.pct / 100.0)
+                item.speed_mb = float(data.get("speed_mb", 0.0) or 0.0)
+                item.detail = data.get("detail", item.detail)
+                eta_val = data.get("eta_sec")
+                item.eta_sec = eta_val if eta_val is not None else -1
+                raw_status = str(data.get("status") or "Đang tải").strip()
+                low_s = raw_status.lower()
+                if "tạm dừng" in low_s or low_s == "paused":
+                    canon_status = "paused"
+                elif "lỗi" in low_s or low_s == "error":
+                    canon_status = "error"
+                elif "hoàn tất" in low_s or low_s == "completed":
+                    canon_status = "completed"
+                else:
+                    canon_status = "downloading"
+                item.status_text = raw_status
+                if item.status != canon_status:
+                    changed_nav = True
+                item.status = canon_status
+                self._update_row_visuals(item)
+                if item.id == self.selected_id:
+                    selected_dirty = True
+
+            elif kind == "done":
+                item.status = "completed"
+                item.pct = 100.0
+                item.speed_mb = 0.0
+                item.eta_sec = 0
+                if data.get("out_file"):
+                    item.out_file = data["out_file"]
+                    item.final_name = os.path.basename(item.out_file)
+                if data.get("total_mb"):
+                    item.total_mb = float(data["total_mb"])
+                    item.downloaded_mb = item.total_mb
+                item.sub_files = data.get("sub_files", [])
+                changed_nav = True
+                self._update_row_visuals(item)
+                self._save_history()
+                if item.id == self.selected_id:
+                    selected_dirty = True
+                if self.cfg.get("auto_open") and os.path.exists(item.out_file):
+                    open_path_in_os(item.out_file)
+
+            elif kind == "error":
+                item.status = "error"
+                item.speed_mb = 0.0
+                item.eta_sec = -1
+                item.detail = data.get("detail", "Lỗi tải xuống")
+                changed_nav = True
+                self._update_row_visuals(item)
+                self._save_history()
+                if item.id == self.selected_id:
+                    selected_dirty = True
+
+            elif kind == "cancelled":
+                item.status = "cancelled"
+                item.speed_mb = 0.0
+                changed_nav = True
+                self._update_row_visuals(item)
+
+        if changed_nav:
+            self._refresh_counts_and_nav()
+        if selected_dirty:
+            self._refresh_detail_panel()
+
+        if self._running:
+            self.root.after(180, self._poll_ui_queue)
+
+    def _tick_sparkline(self):
+        active_items = [x for x in self.items if x.status == "downloading"]
+        total_speed = sum(x.speed_mb for x in active_items)
+        self.speed_history = self.speed_history[1:] + [total_speed]
+
+        spd_text = format_speed(total_speed) if total_speed > 0 else "0 B/s"
+        self.spark_speed_lbl.configure(text=spd_text)
+
+        if active_items:
+            self.status_lbl.configure(text=f"Đang tải {len(active_items)} tệp")
+            self.status_speed_lbl.configure(text=f"↓ {spd_text}")
+        else:
+            self.status_lbl.configure(text="Sẵn sàng")
+            self.status_speed_lbl.configure(text="")
+
+        c = self.spark_canvas
+        c.delete("all")
+        w, h = 176, 44
+        max_v = max(max(self.speed_history), 1.0)
+        step = w / max(len(self.speed_history) - 1, 1)
+        pts = []
+        for i, val in enumerate(self.speed_history):
+            x = i * step
+            y = h - 4 - int((val / max_v) * (h - 10))
+            pts.append((x, y))
+
+        # Baseline
+        c.create_line(0, h - 2, w, h - 2, fill="#1F2430", width=1)
+        # Subtle vertical bars under line
+        for x, y in pts:
+            if y < h - 4:
+                c.create_line(x, y, x, h - 2, fill="#3D2014", width=2)
+        # Orange waveform line
+        flat = [coord for pt in pts for coord in pt]
+        if len(flat) >= 4:
+            c.create_line(*flat, fill=ACCENT_ORANGE, width=2, smooth=True)
+
+        if self._running:
+            self.root.after(350, self._tick_sparkline)
+
+    # ── Dialogs & Helpers ─────────────────────────────────────────────
+    def _open_add_dialog(self):
+        AddLinkDialog(self.root, self.cfg, self.enqueue_job)
+
+    def _open_settings_dialog(self):
+        SettingsDialog(self.root, self.cfg, self._on_settings_saved)
+
+    def _on_settings_saved(self, new_cfg: dict):
+        self.cfg = new_cfg
+        self.status_lbl.configure(text="Đã lưu cài đặt")
+
+    def _show_extension_info(self):
+        messagebox.showinfo(
+            "Tiện ích trình duyệt",
+            f"StreamSniffer Native Host đang hoạt động.\n"
+            f"• Kết nối IPC cục bộ: 127.0.0.1:{self.ipc_port}\n"
+            f"• Hỗ trợ: Google Chrome & Cốc Cốc\n"
+            f"• Tự động bắt link M3U8/HLS, MP4 và phụ đề .srt",
+            parent=self.root,
+        )
+
+    def _focus_search(self, _event=None):
+        self.search_entry.focus_set()
+        self.search_entry.select_range(0, "end")
+
+    def _on_delete_key(self, event=None):
+        focused = self.root.focus_get()
+        if isinstance(focused, (tk.Entry, ttk.Entry)):
+            return
+        self._action_delete_selected(delete_files=False)
+
+    def _on_mousewheel(self, event):
+        try:
+            delta = int(-1 * (event.delta / 120)) if event.delta else 0
+            if delta:
+                self.rows_canvas.yview_scroll(delta, "units")
         except Exception:
             pass
 
-    def _get_selected_rec(self):
-        sel = self.tree.selection()
-        if not sel:
-            return None, None
-        iid = sel[0]
-        return iid, self.jobs.get(iid)
-
-    def _toggle_pause_resume(self):
-        iid, rec = self._get_selected_rec()
-        if not rec:
-            return
-        if rec.get("status") == "running":
-            if rec["pause_event"].is_set():
-                rec["pause_event"].clear()
-                rec["status_label"] = "Đang tiếp tục..."
-                if self.tree.exists(iid):
-                    vals = list(self.tree.item(iid, "values"))
-                    vals[1] = "Đang tiếp tục..."
-                    self.tree.item(iid, values=vals)
-                self.footer_var.set(f"Tiếp tục tải: {rec['filename']}.mp4")
-            else:
-                rec["pause_event"].set()
-                rec["status_label"] = "Tạm dừng"
-                rec["speed_mb"] = 0.0
-                if self.tree.exists(iid):
-                    vals = list(self.tree.item(iid, "values"))
-                    vals[1] = "Tạm dừng"
-                    vals[3] = "-"
-                    self.tree.item(iid, values=vals)
-                self.footer_var.set(f"Đã tạm dừng: {rec['filename']}.mp4")
-            self._refresh_idm_panel()
-        elif rec.get("status") == "error" and rec.get("job", {}).get("url"):
-            rec["cancel_event"] = threading.Event()
-            rec["pause_event"] = threading.Event()
-            rec["delete_after_cancel"] = False
-            rec["status"] = "running"
-            rec["status_label"] = "Đang tải lại..."
-            rec["pct"] = 0.0
-            rec["speed_mb"] = 0.0
-            rec["detail"] = "Đang kết nối..."
-            if self.tree.exists(iid):
-                vals = list(self.tree.item(iid, "values"))
-                vals[1], vals[2], vals[3], vals[4] = "Đang tải lại...", make_text_bar(0.0), "-", "Đang kết nối..."
-                self.tree.item(iid, values=vals)
-            self._refresh_idm_panel()
-            t = threading.Thread(target=self._worker, args=(iid,), daemon=True)
-            rec["thread"] = t
-            t.start()
-
-    def _open_path(self, path):
-        try:
-            if sys.platform == "win32":
-                os.startfile(path)
-            else:
-                subprocess.Popen(["xdg-open", path])
-        except Exception as e:
-            messagebox.showerror("Không mở được", str(e))
-
-    def _open_selected_file(self):
-        _, rec = self._get_selected_rec()
-        if not rec:
-            return
-        path = rec.get("out_file")
-        if path and os.path.isfile(path):
-            self._open_path(path)
-        else:
-            messagebox.showinfo("Chưa sẵn sàng", "File chưa tải xong hoặc đã bị xóa.")
-
-    def _open_selected_folder(self):
-        _, rec = self._get_selected_rec()
-        path = rec.get("out_file") if rec else None
-        if sys.platform == "win32" and path and os.path.isfile(path):
-            subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
-        else:
-            self._open_path(get_output_dir(self.cfg))
-
-    def _cancel_selected(self):
-        iid, rec = self._get_selected_rec()
-        if rec and rec.get("status") == "running":
-            rec["cancel_event"].set()
-            rec["pause_event"].clear()
-            rec["status_label"] = "Đang hủy & xóa tạm..."
-            if self.tree.exists(iid):
-                vals = list(self.tree.item(iid, "values"))
-                vals[1] = "Đang hủy..."
-                self.tree.item(iid, values=vals)
-            self.footer_var.set("Đang dừng và tự xóa dữ liệu tạm...")
-            self._refresh_idm_panel()
-
-    def _delete_selected(self):
-        iid, rec = self._get_selected_rec()
-        if not iid:
-            return
-        if rec and rec.get("status") == "running":
-            if not messagebox.askyesno(
-                "Xóa file đang tải",
-                f"Hủy tải và xóa sạch dữ liệu đang tải dở của:\n{rec['filename']}.mp4 ?",
-            ):
-                return
-            rec["delete_after_cancel"] = True
-            rec["cancel_event"].set()
-            rec["pause_event"].clear()
-            rec["status_label"] = "Đang xóa..."
-            if self.tree.exists(iid):
-                vals = list(self.tree.item(iid, "values"))
-                vals[1] = "Đang xóa..."
-                self.tree.item(iid, values=vals)
-            self.footer_var.set("Đang dừng và xóa sạch file đang tải dở...")
-            self._refresh_idm_panel()
-            return
-
-        path = rec.get("out_file") if rec else None
-        if path and os.path.isfile(path):
-            if not messagebox.askyesno("Xóa file", f"Xóa file khỏi ổ đĩa?\n{path}"):
-                return
-        self._cleanup_job_disk_files(rec)
-        if self.tree.exists(iid):
-            self.tree.delete(iid)
-        self.jobs.pop(iid, None)
-        self._save_history()
-        self._refresh_idm_panel()
-        self.footer_var.set("Đã xóa file khỏi danh sách và ổ đĩa.")
-
-    def _clear_finished(self):
-        for iid in list(self.tree.get_children()):
-            rec = self.jobs.get(iid)
-            if not rec or rec.get("status") != "running":
-                self.tree.delete(iid)
-                self.jobs.pop(iid, None)
-        self._save_history()
-        self._refresh_idm_panel()
-
+    # ── History Persistence ───────────────────────────────────────────
     def _load_history(self):
-        if not os.path.isfile(HISTORY_FILE):
+        if not os.path.exists(HISTORY_FILE):
             return
         try:
             with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-                items = json.load(f)
-            for idx, it in enumerate(items[:25]):
-                out_file = it.get("out_file", "")
-                if not out_file or not os.path.isfile(out_file):
-                    continue
-                iid = f"hist_{idx}_{int(time.time())}"
-                size_mb = os.path.getsize(out_file) / (1024 * 1024)
-                self.tree.insert(
-                    "",
-                    tk.END,
-                    iid=iid,
-                    values=(os.path.basename(out_file), "Hoàn tất", make_text_bar(100.0), "-", f"{size_mb:.1f} MB"),
-                )
-                self.jobs[iid] = {
-                    "id": iid,
-                    "job": {},
-                    "filename": os.path.splitext(os.path.basename(out_file))[0],
-                    "out_file": out_file,
-                    "status": "done",
-                    "status_label": "Hoàn tất",
-                    "pct": 100.0,
-                    "downloaded_mb": size_mb,
-                    "speed_mb": 0.0,
-                    "eta_sec": 0,
-                    "detail": f"{size_mb:.1f} MB",
-                    "cancel_event": threading.Event(),
-                    "pause_event": threading.Event(),
-                }
+                records = json.load(f)
+            if not isinstance(records, list):
+                return
+            for rec in records:
+                if isinstance(rec, dict) and rec.get("job"):
+                    item = DownloadItem(rec["job"], item_id=rec.get("id"), restored=rec)
+                    self.items.append(item)
         except Exception:
             pass
 
     def _save_history(self):
-        items = []
-        for iid in self.tree.get_children():
-            rec = self.jobs.get(iid)
-            if rec and rec.get("status") == "done" and os.path.isfile(rec.get("out_file", "")):
-                items.append({"out_file": rec["out_file"]})
         try:
+            data = [x.to_record() for x in self.items[:150]]
             with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-                json.dump(items[:25], f, ensure_ascii=False, indent=2)
+                json.dump(data, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
 
+    # ── Single-Instance TCP IPC Server ────────────────────────────────
     def _start_ipc_server(self):
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            srv.bind(("127.0.0.1", DEFAULT_PORT))
-        except OSError:
-            srv.bind(("127.0.0.1", 0))
-        port = srv.getsockname()[1]
-        srv.listen(8)
+        def server_loop():
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                srv.bind(("127.0.0.1", DEFAULT_PORT))
+            except Exception:
+                srv.bind(("127.0.0.1", 0))
+            srv.listen(8)
+            self.ipc_port = srv.getsockname()[1]
+            try:
+                with open(PORT_FILE, "w", encoding="utf-8") as f:
+                    f.write(str(self.ipc_port))
+            except Exception:
+                pass
+            self.root.after(0, lambda p=self.ipc_port: self.ext_status_lbl.configure(text=f"● Tiện ích: Đã kết nối (Port {p})"))
 
-        with open(PORT_FILE, "w", encoding="utf-8") as f:
-            f.write(str(port))
-
-        def accept_loop():
-            while True:
+            while self._running:
                 try:
+                    srv.settimeout(1.0)
                     conn, _ = srv.accept()
-                    with conn:
-                        data = b""
-                        while True:
-                            chunk = conn.recv(65536)
-                            if not chunk:
-                                break
-                            data += chunk
-                            if b"\n" in data:
-                                break
-                        msg = json.loads(data.decode("utf-8").strip())
-                        act = msg.get("action")
-                        if act == "add_job":
-                            self.ui_queue.put(("add_job", msg.get("job") or {}))
-                            conn.sendall(b'{"ok":true}\n')
-                        elif act == "focus":
-                            self.ui_queue.put(("focus",))
-                            conn.sendall(b'{"ok":true}\n')
-                        else:
-                            conn.sendall(b'{"ok":true}\n')
+                except socket.timeout:
+                    continue
+                except Exception:
+                    break
+
+                try:
+                    raw = b""
+                    while True:
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            break
+                        raw += chunk
+                        if b"\n" in raw:
+                            break
+                    msg = json.loads(raw.decode("utf-8").strip() or "{}")
+                    action = msg.get("action")
+                    if action == "add_job" and isinstance(msg.get("job"), dict):
+                        self.root.after(0, lambda j=msg["job"]: self.enqueue_job(j))
+                    elif action == "focus":
+                        self.root.after(0, self._bring_to_front)
+                    conn.sendall(b'{"ok":true}\n')
                 except Exception:
                     pass
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
-        threading.Thread(target=accept_loop, daemon=True).start()
+        threading.Thread(target=server_loop, daemon=True).start()
+
+    def _bring_to_front(self):
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
 
     def _on_close(self):
-        running_recs = [r for r in self.jobs.values() if r.get("status") == "running"]
-        if running_recs:
-            if not messagebox.askyesno(
-                "Đang tải",
-                "Vẫn còn file đang tải (hoặc tạm dừng).\nĐóng app sẽ hủy và tự xóa toàn bộ dữ liệu tải dở?",
-            ):
-                return
-            for r in running_recs:
-                r["cancel_event"].set()
-                r["pause_event"].clear()
-            for r in running_recs:
-                th = r.get("thread")
-                if th and th.is_alive():
-                    th.join(timeout=1.5)
-                self._cleanup_job_disk_files(r)
+        self._running = False
+        for item in self.items:
+            if item.status in ("downloading", "paused"):
+                item.cancel_event.set()
+                item.pause_event.clear()
+        self._save_history()
         try:
             if os.path.exists(PORT_FILE):
                 os.remove(PORT_FILE)
@@ -960,8 +2058,10 @@ class StreamSnifferGUI:
 
 
 def main():
+    enable_windows_dpi_awareness()
+    job_file = sys.argv[1] if len(sys.argv) > 1 else None
     root = tk.Tk()
-    StreamSnifferGUI(root)
+    StreamSnifferApp(root, initial_job_file=job_file)
     root.mainloop()
 
 
