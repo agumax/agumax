@@ -1,2 +1,2 @@
 @echo off
-python "%~dp0host.py" %*
+python -B "%~dp0host.py" %*

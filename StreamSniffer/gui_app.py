@@ -9,6 +9,8 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+sys.dont_write_bytecode = True
+
 from download_engine import (
     get_output_dir,
     load_config,

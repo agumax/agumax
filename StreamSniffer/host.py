@@ -1,9 +1,12 @@
 import json
 import os
+import shutil
 import socket
 import struct
 import subprocess
 import sys
+
+sys.dont_write_bytecode = True
 
 if sys.platform == "win32":
     import msvcrt
@@ -11,6 +14,7 @@ if sys.platform == "win32":
     msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+shutil.rmtree(os.path.join(BASE_DIR, "__pycache__"), ignore_errors=True)
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 PORT_FILE = os.path.join(BASE_DIR, "gui_port.txt")
 
@@ -129,7 +133,7 @@ def _launch_gui_or_console(job):
         with open(job_file, "w", encoding="utf-8") as f:
             json.dump(job, f, ensure_ascii=False, indent=2)
         gui_script = os.path.join(BASE_DIR, "gui_app.py")
-        spawn_detached([_pythonw_exe(), gui_script, job_file], gui=True)
+        spawn_detached([_pythonw_exe(), "-B", gui_script, job_file], gui=True)
         return "gui_new"
 
     # Console fallback if tkinter is missing
@@ -137,7 +141,7 @@ def _launch_gui_or_console(job):
     with open(job_file, "w", encoding="utf-8") as f:
         json.dump(job, f, ensure_ascii=False, indent=2)
     hls_script = os.path.join(BASE_DIR, "hls_downloader.py")
-    spawn_detached([sys.executable, hls_script, job_file], gui=False)
+    spawn_detached([sys.executable, "-B", hls_script, job_file], gui=False)
     return "console"
 
 
@@ -294,7 +298,7 @@ def main():
             else:
                 if not _send_to_running_gui({"action": "focus"}):
                     gui_script = os.path.join(BASE_DIR, "gui_app.py")
-                    spawn_detached([_pythonw_exe(), gui_script], gui=True)
+                    spawn_detached([_pythonw_exe(), "-B", gui_script], gui=True)
                 send_message({"ok": True, "message": "Đã mở StreamSniffer Downloader!"})
         elif action == "download":
             res = handle_download(msg, cfg)

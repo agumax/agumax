@@ -3,6 +3,8 @@ import os
 import subprocess
 import sys
 
+sys.dont_write_bytecode = True
+
 from download_engine import load_config, run_download_job
 
 

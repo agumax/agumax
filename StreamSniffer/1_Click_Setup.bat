@@ -10,6 +10,7 @@ echo.
 set "EXT_ID=bbghfaeoiggmmlalpmabgamlnnieocld"
 set "EXT_DIR=%~dp0"
 if "%EXT_DIR:~-1%"=="\" set "EXT_DIR=%EXT_DIR:~0,-1%"
+if exist "%EXT_DIR%\__pycache__" rmdir /s /q "%EXT_DIR%\__pycache__"
 set "BAT_PATH=%EXT_DIR%\run_host.bat"
 set "BAT_PATH_JSON=%BAT_PATH:\=\\%"
 set "MANIFEST_OUT=%EXT_DIR%\com.agumax.streamsniffer.json"
