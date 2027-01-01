@@ -1,4 +1,5 @@
 import concurrent.futures
+import glob
 import gzip
 import http.cookiejar
 import json
@@ -13,6 +14,8 @@ import time
 import urllib.parse
 import urllib.request
 import zlib
+
+sys.dont_write_bytecode = True
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
@@ -57,6 +60,78 @@ def get_output_dir(cfg=None):
     out = os.path.abspath(os.path.expanduser(cfg.get("output_dir", "~/Downloads/StreamSniffer")))
     os.makedirs(out, exist_ok=True)
     return out
+
+
+def resolve_ffmpeg(cfg=None):
+    if cfg is None:
+        cfg = load_config()
+    configured = (cfg.get("ffmpeg_path") or "ffmpeg").strip()
+    if configured and os.path.isfile(configured):
+        return configured
+    found = shutil.which(configured) or shutil.which("ffmpeg")
+    if found:
+        return found
+
+    if sys.platform == "win32":
+        # 1. Read live Registry PATH (in case Chrome inherited an older PATH before winget install)
+        reg_dirs = []
+        try:
+            import winreg
+            for hive, subkey in (
+                (winreg.HKEY_CURRENT_USER, r"Environment"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+            ):
+                try:
+                    with winreg.OpenKey(hive, subkey) as k:
+                        val, _ = winreg.QueryValueEx(k, "Path")
+                        for p in val.split(";"):
+                            p = os.path.expandvars(p.strip())
+                            if p:
+                                reg_dirs.append(p)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        for d in reg_dirs:
+            cand = os.path.join(d, "ffmpeg.exe")
+            if os.path.isfile(cand):
+                os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+                return cand
+
+        # 2. Common Windows FFmpeg paths (WinGet, Chocolately, Scoop, VDH CoApp, manual)
+        local_app = os.environ.get("LocalAppData", "")
+        prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+        prog_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        prog_data = os.environ.get("ProgramData", r"C:\ProgramData")
+        user_prof = os.environ.get("UserProfile", "")
+
+        candidates = [
+            os.path.join(BASE_DIR, "ffmpeg.exe"),
+            os.path.join(BASE_DIR, "bin", "ffmpeg.exe"),
+            os.path.join(local_app, "Microsoft", "WinGet", "Links", "ffmpeg.exe"),
+            r"C:\ffmpeg\bin\ffmpeg.exe",
+            os.path.join(prog_files, "ffmpeg", "bin", "ffmpeg.exe"),
+            os.path.join(prog_x86, "ffmpeg", "bin", "ffmpeg.exe"),
+            os.path.join(prog_data, "chocolatey", "bin", "ffmpeg.exe"),
+            os.path.join(user_prof, "scoop", "shims", "ffmpeg.exe"),
+            os.path.join(prog_files, "net.downloadhelper.coapp", "converter", "build", "win", "64", "ffmpeg.exe"),
+            os.path.join(local_app, "Programs", "net.downloadhelper.coapp", "converter", "build", "win", "64", "ffmpeg.exe"),
+        ]
+        for pat in (
+            os.path.join(local_app, "Microsoft", "WinGet", "Packages", "*FFmpeg*", "**", "ffmpeg.exe"),
+            os.path.join(prog_files, "*FFmpeg*", "**", "ffmpeg.exe"),
+            os.path.join(prog_files, "*DownloadHelper*", "**", "ffmpeg.exe"),
+        ):
+            candidates.extend(glob.glob(pat, recursive=True))
+
+        for cand in candidates:
+            if cand and os.path.isfile(cand):
+                d = os.path.dirname(cand)
+                os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+                return cand
+
+    return None
 
 
 def sanitize_filename(name):
@@ -587,8 +662,11 @@ def run_download_job(job, progress_cb=None, cancel_event=None):
             progress_cb(pct=100, downloaded_mb=size_mb, speed_mb=0, detail=f"{size_mb:.1f} MB", status="Hoàn tất")
         return out_file, saved_subs
 
-    if not shutil.which(ffmpeg_bin):
-        raise RuntimeError("Không tìm thấy FFmpeg trên PATH! Hãy cài FFmpeg trước.")
+    ffmpeg_bin = resolve_ffmpeg(cfg)
+    if not ffmpeg_bin:
+        raise RuntimeError(
+            "Chưa tìm thấy ffmpeg.exe! Mở PowerShell thường và chạy: winget install Gyan.FFmpeg"
+        )
 
     if progress_cb:
         progress_cb(pct=0, downloaded_mb=0, speed_mb=0, detail="Đang đọc playlist .m3u8...", status="Đang phân tích")

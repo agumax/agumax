@@ -42,11 +42,14 @@ if %errorlevel%==0 (
     echo [2/4] CANH BAO: Chua thay Python tren PATH. Hay cai Python 3 va chon Add to PATH.
 )
 
-where ffmpeg >nul 2>&1
-if %errorlevel%==0 (
+set "FFMPEG_OK=0"
+where ffmpeg >nul 2>&1 && set "FFMPEG_OK=1"
+if exist "%LocalAppData%\Microsoft\WinGet\Links\ffmpeg.exe" set "FFMPEG_OK=1"
+if exist "C:\ffmpeg\bin\ffmpeg.exe" set "FFMPEG_OK=1"
+if "%FFMPEG_OK%"=="1" (
     echo [3/4] FFmpeg: OK
 ) else (
-    echo [3/4] LUU Y: Chua thay FFmpeg tren PATH - co FFmpeg se ghep .mp4 chuan.
+    echo [3/4] LUU Y: Chua thay FFmpeg - hay chay PowerShell thuong: winget install Gyan.FFmpeg
 )
 
 :: 3. Copy duong dan thu muc StreamSniffer vao Clipboard
