@@ -852,6 +852,50 @@ def _download_http_multithread(url, headers, out_file, threads, progress_cb, can
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def cleanup_stale_temp_dirs(output_dir=None):
+    removed = 0
+    tmp_root = tempfile.gettempdir()
+    try:
+        for name in os.listdir(tmp_root):
+            if name.startswith("ss_hls_") or name.startswith("ss_http_"):
+                full = os.path.join(tmp_root, name)
+                if os.path.isdir(full):
+                    shutil.rmtree(full, ignore_errors=True)
+                    removed += 1
+    except Exception:
+        pass
+    try:
+        for name in os.listdir(BASE_DIR):
+            if (name.startswith("job_") or name.startswith("job_iload_")) and name.endswith(".json"):
+                try:
+                    os.remove(os.path.join(BASE_DIR, name))
+                    removed += 1
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    if output_dir and os.path.isdir(output_dir):
+        try:
+            for name in os.listdir(output_dir):
+                if name.endswith(".downloading.mp4"):
+                    try:
+                        os.remove(os.path.join(output_dir, name))
+                        removed += 1
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    return removed
+
+
+def _safe_remove(path):
+    try:
+        if path and os.path.isfile(path):
+            os.remove(path)
+    except Exception:
+        pass
+
+
 def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None):
     cfg = load_config()
     threads = int(job.get("threads") or cfg.get("threads", 24))
@@ -868,6 +912,7 @@ def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None)
 
     is_hls = stream_type in ("HLS", "M3U8") or ".m3u8" in url.lower()
     out_file = os.path.join(output_dir, f"{filename}.mp4")
+    staging_file = os.path.join(output_dir, f"{filename}.downloading.mp4")
 
     saved_subs = []
     if subtitles:
@@ -885,144 +930,158 @@ def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None)
             except Exception:
                 pass
 
-    if not is_hls:
-        if progress_cb:
-            progress_cb(pct=0, downloaded_mb=0, speed_mb=0, detail="Đang kết nối...", status="Đang tải HTTP", eta_sec=None)
-        _download_http_multithread(url, headers, out_file, threads, progress_cb, cancel_event, pause_event)
-        size_mb = os.path.getsize(out_file) / (1024 * 1024)
-        if progress_cb:
-            progress_cb(pct=100, downloaded_mb=size_mb, speed_mb=0, detail=f"{size_mb:.1f} MB", status="Hoàn tất", eta_sec=0)
-        return out_file, saved_subs
-
-    if shutil.which(n_m3u8dl):
-        if progress_cb:
-            progress_cb(pct=10, downloaded_mb=0, speed_mb=0, detail="Đang chạy N_m3u8DL-RE...", status="Đang tải HLS", eta_sec=None)
-        cmd = [
-            n_m3u8dl,
-            url,
-            "--save-dir",
-            output_dir,
-            "--save-name",
-            filename,
-            "--thread-count",
-            str(threads),
-            "--auto-select",
-        ]
-        for k, v in headers.items():
-            cmd += ["-H", f"{k}: {v}"]
-        subprocess.run(cmd, check=True)
-        size_mb = os.path.getsize(out_file) / (1024 * 1024) if os.path.exists(out_file) else 0
-        if progress_cb:
-            progress_cb(pct=100, downloaded_mb=size_mb, speed_mb=0, detail=f"{size_mb:.1f} MB", status="Hoàn tất", eta_sec=0)
-        return out_file, saved_subs
-
-    ffmpeg_bin = resolve_ffmpeg(cfg)
-    if not ffmpeg_bin:
-        raise RuntimeError(
-            "Chưa tìm thấy ffmpeg.exe! Mở PowerShell thường và chạy: winget install Gyan.FFmpeg"
-        )
-
-    if progress_cb:
-        progress_cb(pct=0, downloaded_mb=0, speed_mb=0, detail="Đang đọc playlist .m3u8...", status="Đang phân tích", eta_sec=None)
-
-    max_height = int(job.get("max_height") if job.get("max_height") is not None else cfg.get("max_height", 0))
-    target_url = url
-    text = fetch_text(target_url, headers)
-    if "#EXT-X-STREAM-INF" in text:
-        target_url, picked_audio = pick_best_variant_and_audio(text, target_url, max_height=max_height)
-        if picked_audio and not audio_url:
-            audio_url = picked_audio
-        text = fetch_text(target_url, headers)
-
-    mux_ok = False
-    expected_dur = 0.0
-
-    if text.lstrip().startswith("#EXTM3U"):
-        tmp_dir = tempfile.mkdtemp(prefix="ss_hls_")
-        try:
-            v_local, expected_dur, v_bytes = _download_track(
-                "Video", text, target_url, headers, tmp_dir, "v", threads, progress_cb, cancel_event, pause_event
-            )
-            a_local = None
-            if audio_url:
-                try:
-                    a_text = fetch_text(audio_url, headers)
-                    if a_text.lstrip().startswith("#EXTM3U"):
-                        a_local, _, _ = _download_track(
-                            "Audio", a_text, audio_url, headers, tmp_dir, "a", threads, progress_cb, cancel_event, pause_event
-                        )
-                except Exception:
-                    pass
-
-            wait_if_paused(pause_event, cancel_event)
+    try:
+        if not is_hls:
             if progress_cb:
-                progress_cb(
-                    pct=99.0,
-                    downloaded_mb=v_bytes / (1024 * 1024),
-                    speed_mb=0,
-                    detail="Đang ghép FFmpeg (+faststart)...",
-                    status="Đang ghép MP4",
-                    eta_sec=0,
-                )
+                progress_cb(pct=0, downloaded_mb=0, speed_mb=0, detail="Đang kết nối...", status="Đang tải HTTP", eta_sec=None)
+            _download_http_multithread(url, headers, staging_file, threads, progress_cb, cancel_event, pause_event)
+            if cancel_event and cancel_event.is_set():
+                raise RuntimeError("Đã hủy tải")
+            os.replace(staging_file, out_file)
+            size_mb = os.path.getsize(out_file) / (1024 * 1024)
+            if progress_cb:
+                progress_cb(pct=100, downloaded_mb=size_mb, speed_mb=0, detail=f"{size_mb:.1f} MB", status="Hoàn tất", eta_sec=0)
+            return out_file, saved_subs
 
+        if shutil.which(n_m3u8dl):
+            if progress_cb:
+                progress_cb(pct=10, downloaded_mb=0, speed_mb=0, detail="Đang chạy N_m3u8DL-RE...", status="Đang tải HLS", eta_sec=None)
             cmd = [
-                ffmpeg_bin,
-                "-y",
-                "-allowed_extensions",
-                "ALL",
-                "-protocol_whitelist",
-                "file,crypto,data",
-                "-i",
-                v_local,
+                n_m3u8dl,
+                url,
+                "--save-dir",
+                output_dir,
+                "--save-name",
+                filename,
+                "--thread-count",
+                str(threads),
+                "--auto-select",
             ]
-            if a_local:
-                cmd += [
+            for k, v in headers.items():
+                cmd += ["-H", f"{k}: {v}"]
+            subprocess.run(cmd, check=True)
+            size_mb = os.path.getsize(out_file) / (1024 * 1024) if os.path.exists(out_file) else 0
+            if progress_cb:
+                progress_cb(pct=100, downloaded_mb=size_mb, speed_mb=0, detail=f"{size_mb:.1f} MB", status="Hoàn tất", eta_sec=0)
+            return out_file, saved_subs
+
+        ffmpeg_bin = resolve_ffmpeg(cfg)
+        if not ffmpeg_bin:
+            raise RuntimeError(
+                "Chưa tìm thấy ffmpeg.exe! Mở PowerShell thường và chạy: winget install Gyan.FFmpeg"
+            )
+
+        if progress_cb:
+            progress_cb(pct=0, downloaded_mb=0, speed_mb=0, detail="Đang đọc playlist .m3u8...", status="Đang phân tích", eta_sec=None)
+
+        max_height = int(job.get("max_height") if job.get("max_height") is not None else cfg.get("max_height", 0))
+        target_url = url
+        text = fetch_text(target_url, headers)
+        if "#EXT-X-STREAM-INF" in text:
+            target_url, picked_audio = pick_best_variant_and_audio(text, target_url, max_height=max_height)
+            if picked_audio and not audio_url:
+                audio_url = picked_audio
+            text = fetch_text(target_url, headers)
+
+        mux_ok = False
+        expected_dur = 0.0
+
+        if text.lstrip().startswith("#EXTM3U"):
+            tmp_dir = tempfile.mkdtemp(prefix="ss_hls_")
+            try:
+                v_local, expected_dur, v_bytes = _download_track(
+                    "Video", text, target_url, headers, tmp_dir, "v", threads, progress_cb, cancel_event, pause_event
+                )
+                a_local = None
+                if audio_url:
+                    try:
+                        a_text = fetch_text(audio_url, headers)
+                        if a_text.lstrip().startswith("#EXTM3U"):
+                            a_local, _, _ = _download_track(
+                                "Audio", a_text, audio_url, headers, tmp_dir, "a", threads, progress_cb, cancel_event, pause_event
+                            )
+                    except Exception:
+                        pass
+
+                wait_if_paused(pause_event, cancel_event)
+                if progress_cb:
+                    progress_cb(
+                        pct=99.0,
+                        downloaded_mb=v_bytes / (1024 * 1024),
+                        speed_mb=0,
+                        detail="Đang ghép FFmpeg (+faststart)...",
+                        status="Đang ghép MP4",
+                        eta_sec=0,
+                    )
+
+                cmd = [
+                    ffmpeg_bin,
+                    "-y",
                     "-allowed_extensions",
                     "ALL",
                     "-protocol_whitelist",
                     "file,crypto,data",
                     "-i",
-                    a_local,
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "1:a:0?",
+                    v_local,
                 ]
-            cmd += ["-c", "copy", "-fflags", "+genpts", "-movflags", "+faststart", out_file]
+                if a_local:
+                    cmd += [
+                        "-allowed_extensions",
+                        "ALL",
+                        "-protocol_whitelist",
+                        "file,crypto,data",
+                        "-i",
+                        a_local,
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "1:a:0?",
+                    ]
+                cmd += ["-c", "copy", "-fflags", "+genpts", "-movflags", "+faststart", staging_file]
 
-            kw = {}
-            if sys.platform == "win32":
-                kw["creationflags"] = subprocess.CREATE_NO_WINDOW
-            res = subprocess.run(cmd, cwd=tmp_dir, capture_output=True, text=True, **kw)
-            if res.returncode == 0:
-                valid, _ = verify_mp4_with_ffprobe(out_file, ffmpeg_bin, expected_dur)
-                if valid:
-                    mux_ok = True
-        except Exception:
-            if cancel_event and cancel_event.is_set():
-                raise
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+                kw = {}
+                if sys.platform == "win32":
+                    kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+                res = subprocess.run(cmd, cwd=tmp_dir, capture_output=True, text=True, **kw)
+                if res.returncode == 0:
+                    valid, _ = verify_mp4_with_ffprobe(staging_file, ffmpeg_bin, expected_dur)
+                    if valid:
+                        mux_ok = True
+            except Exception:
+                if cancel_event and cancel_event.is_set():
+                    raise
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    if not mux_ok:
-        wait_if_paused(pause_event, cancel_event)
+        if not mux_ok:
+            wait_if_paused(pause_event, cancel_event)
+            if progress_cb:
+                progress_cb(pct=5.0, downloaded_mb=0, speed_mb=0, detail="Đang kết nối FFmpeg trực tiếp...", status="FFmpeg Direct", eta_sec=None)
+            _run_ffmpeg_direct(
+                target_url,
+                audio_url,
+                headers,
+                staging_file,
+                ffmpeg_bin,
+                expected_dur=expected_dur,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
+            valid, reason = verify_mp4_with_ffprobe(staging_file, ffmpeg_bin, expected_dur)
+            if not valid:
+                raise RuntimeError(reason)
+
+        if cancel_event and cancel_event.is_set():
+            raise RuntimeError("Đã hủy tải")
+
+        os.replace(staging_file, out_file)
+        size_mb = os.path.getsize(out_file) / (1024 * 1024)
         if progress_cb:
-            progress_cb(pct=5.0, downloaded_mb=0, speed_mb=0, detail="Đang kết nối FFmpeg trực tiếp...", status="FFmpeg Direct", eta_sec=None)
-        _run_ffmpeg_direct(
-            target_url,
-            audio_url,
-            headers,
-            out_file,
-            ffmpeg_bin,
-            expected_dur=expected_dur,
-            progress_cb=progress_cb,
-            cancel_event=cancel_event,
-        )
-        valid, reason = verify_mp4_with_ffprobe(out_file, ffmpeg_bin, expected_dur)
-        if not valid:
-            raise RuntimeError(reason)
-
-    size_mb = os.path.getsize(out_file) / (1024 * 1024)
-    if progress_cb:
-        progress_cb(pct=100.0, downloaded_mb=size_mb, speed_mb=0, detail=f"{size_mb:.1f} MB", status="Hoàn tất", eta_sec=0)
-    return out_file, saved_subs
+            progress_cb(pct=100.0, downloaded_mb=size_mb, speed_mb=0, detail=f"{size_mb:.1f} MB", status="Hoàn tất", eta_sec=0)
+        return out_file, saved_subs
+    except Exception:
+        _safe_remove(staging_file)
+        if cancel_event and cancel_event.is_set():
+            for s in saved_subs:
+                _safe_remove(s)
+        raise

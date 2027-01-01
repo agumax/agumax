@@ -12,6 +12,7 @@ from tkinter import filedialog, messagebox, ttk
 sys.dont_write_bytecode = True
 
 from download_engine import (
+    cleanup_stale_temp_dirs,
     format_duration,
     get_output_dir,
     load_config,
@@ -40,6 +41,7 @@ class StreamSnifferGUI:
         self.root.configure(bg="#14181f")
 
         self.cfg = load_config()
+        cleanup_stale_temp_dirs(get_output_dir(self.cfg))
         self.ui_queue = queue.Queue()
         self.jobs = {}
 
@@ -552,6 +554,7 @@ class StreamSnifferGUI:
         self.footer_var.set(f"Đang tải: {filename}.mp4")
 
         t = threading.Thread(target=self._worker, args=(item_id,), daemon=True)
+        rec["thread"] = t
         t.start()
 
     def _worker(self, item_id):
@@ -577,7 +580,10 @@ class StreamSnifferGUI:
                 ("done", item_id, out_file, size_mb, f"{size_mb:.1f} MB{sub_info}")
             )
         except Exception as e:
-            self.ui_queue.put(("error", item_id, str(e)))
+            if cancel_event.is_set():
+                self.ui_queue.put(("cancelled", item_id))
+            else:
+                self.ui_queue.put(("error", item_id, str(e)))
 
     def _poll_queue(self):
         selected_iid, _ = self._get_selected_rec()
@@ -597,17 +603,18 @@ class StreamSnifferGUI:
                     rec = self.jobs.get(item_id)
                     if rec:
                         is_paused = rec["pause_event"].is_set()
-                        rec["status_label"] = "Tạm dừng" if is_paused else status
+                        is_deleting = rec.get("delete_after_cancel")
+                        rec["status_label"] = "Đang xóa..." if is_deleting else ("Tạm dừng" if is_paused else status)
                         rec["pct"] = pct
                         rec["downloaded_mb"] = dl_mb
-                        rec["speed_mb"] = 0.0 if is_paused else speed_mb
+                        rec["speed_mb"] = 0.0 if (is_paused or is_deleting) else speed_mb
                         rec["detail"] = detail
-                        rec["eta_sec"] = None if is_paused else eta_sec
+                        rec["eta_sec"] = None if (is_paused or is_deleting) else eta_sec
                     if self.tree.exists(item_id):
                         vals = list(self.tree.item(item_id, "values"))
-                        vals[1] = "Tạm dừng" if (rec and rec["pause_event"].is_set()) else status
+                        vals[1] = rec["status_label"] if rec else status
                         vals[2] = make_text_bar(pct)
-                        vals[3] = "-" if (rec and rec["pause_event"].is_set()) or speed_mb <= 0 else f"{speed_mb:5.2f} MB/s"
+                        vals[3] = "-" if (rec and (rec["pause_event"].is_set() or rec.get("delete_after_cancel"))) or speed_mb <= 0 else f"{speed_mb:5.2f} MB/s"
                         vals[4] = detail
                         self.tree.item(item_id, values=vals)
                     if item_id == selected_iid:
@@ -634,6 +641,31 @@ class StreamSnifferGUI:
                         need_panel_refresh = True
                     if self.auto_open_var.get() and os.path.isfile(out_file):
                         self._open_path(out_file)
+                elif kind == "cancelled":
+                    _, item_id = msg
+                    rec = self.jobs.get(item_id)
+                    self._cleanup_job_disk_files(rec)
+                    if rec and rec.get("delete_after_cancel"):
+                        if self.tree.exists(item_id):
+                            self.tree.delete(item_id)
+                        self.jobs.pop(item_id, None)
+                        self.footer_var.set("Đã dừng và xóa sạch file đang tải dở!")
+                        need_panel_refresh = True
+                    else:
+                        if rec:
+                            rec["status"] = "error"
+                            rec["status_label"] = "Đã hủy"
+                            rec["speed_mb"] = 0.0
+                            rec["pct"] = 0.0
+                            rec["detail"] = "Đã hủy & tự xóa file tạm"
+                        if self.tree.exists(item_id):
+                            vals = list(self.tree.item(item_id, "values"))
+                            vals[1], vals[2], vals[3], vals[4] = "Đã hủy", make_text_bar(0.0), "-", "Đã hủy & tự xóa file tạm"
+                            self.tree.item(item_id, values=vals)
+                        self.footer_var.set("Đã hủy tải và tự xóa sạch file tạm.")
+                        if item_id == selected_iid:
+                            need_panel_refresh = True
+                    self._save_history()
                 elif kind == "error":
                     _, item_id, err = msg
                     rec = self.jobs.get(item_id)
@@ -656,6 +688,23 @@ class StreamSnifferGUI:
         if need_panel_refresh:
             self._refresh_idm_panel()
         self.root.after(100, self._poll_queue)
+
+    def _cleanup_job_disk_files(self, rec):
+        if not rec:
+            return
+        out_file = rec.get("out_file")
+        candidates = []
+        if out_file:
+            base, _ = os.path.splitext(out_file)
+            candidates.extend([out_file, f"{base}.downloading.mp4", f"{base}.srt"])
+            for idx in range(2, 6):
+                candidates.append(f"{base}.{idx}.srt")
+        for p in candidates:
+            try:
+                if p and os.path.isfile(p):
+                    os.remove(p)
+            except Exception:
+                pass
 
     def _bring_to_front(self):
         try:
@@ -700,6 +749,7 @@ class StreamSnifferGUI:
         elif rec.get("status") == "error" and rec.get("job", {}).get("url"):
             rec["cancel_event"] = threading.Event()
             rec["pause_event"] = threading.Event()
+            rec["delete_after_cancel"] = False
             rec["status"] = "running"
             rec["status_label"] = "Đang tải lại..."
             rec["pct"] = 0.0
@@ -710,7 +760,9 @@ class StreamSnifferGUI:
                 vals[1], vals[2], vals[3], vals[4] = "Đang tải lại...", make_text_bar(0.0), "-", "Đang kết nối..."
                 self.tree.item(iid, values=vals)
             self._refresh_idm_panel()
-            threading.Thread(target=self._worker, args=(iid,), daemon=True).start()
+            t = threading.Thread(target=self._worker, args=(iid,), daemon=True)
+            rec["thread"] = t
+            t.start()
 
     def _open_path(self, path):
         try:
@@ -740,32 +792,51 @@ class StreamSnifferGUI:
             self._open_path(get_output_dir(self.cfg))
 
     def _cancel_selected(self):
-        _, rec = self._get_selected_rec()
+        iid, rec = self._get_selected_rec()
         if rec and rec.get("status") == "running":
             rec["cancel_event"].set()
             rec["pause_event"].clear()
-            self.footer_var.set("Đang dừng tải...")
+            rec["status_label"] = "Đang hủy & xóa tạm..."
+            if self.tree.exists(iid):
+                vals = list(self.tree.item(iid, "values"))
+                vals[1] = "Đang hủy..."
+                self.tree.item(iid, values=vals)
+            self.footer_var.set("Đang dừng và tự xóa dữ liệu tạm...")
+            self._refresh_idm_panel()
 
     def _delete_selected(self):
         iid, rec = self._get_selected_rec()
         if not iid:
             return
         if rec and rec.get("status") == "running":
+            if not messagebox.askyesno(
+                "Xóa file đang tải",
+                f"Hủy tải và xóa sạch dữ liệu đang tải dở của:\n{rec['filename']}.mp4 ?",
+            ):
+                return
+            rec["delete_after_cancel"] = True
             rec["cancel_event"].set()
             rec["pause_event"].clear()
+            rec["status_label"] = "Đang xóa..."
+            if self.tree.exists(iid):
+                vals = list(self.tree.item(iid, "values"))
+                vals[1] = "Đang xóa..."
+                self.tree.item(iid, values=vals)
+            self.footer_var.set("Đang dừng và xóa sạch file đang tải dở...")
+            self._refresh_idm_panel()
+            return
+
         path = rec.get("out_file") if rec else None
         if path and os.path.isfile(path):
-            if messagebox.askyesno("Xóa file", f"Xóa file khỏi ổ đĩa?\n{path}"):
-                try:
-                    os.remove(path)
-                except Exception as e:
-                    messagebox.showerror("Lỗi xóa", str(e))
-                    return
+            if not messagebox.askyesno("Xóa file", f"Xóa file khỏi ổ đĩa?\n{path}"):
+                return
+        self._cleanup_job_disk_files(rec)
         if self.tree.exists(iid):
             self.tree.delete(iid)
         self.jobs.pop(iid, None)
         self._save_history()
         self._refresh_idm_panel()
+        self.footer_var.set("Đã xóa file khỏi danh sách và ổ đĩa.")
 
     def _clear_finished(self):
         for iid in list(self.tree.get_children()):
@@ -866,11 +937,21 @@ class StreamSnifferGUI:
         threading.Thread(target=accept_loop, daemon=True).start()
 
     def _on_close(self):
-        running = any(r.get("status") == "running" for r in self.jobs.values())
-        if running and not messagebox.askyesno(
-            "Đang tải", "Vẫn còn file đang tải. Bạn có chắc muốn đóng?"
-        ):
-            return
+        running_recs = [r for r in self.jobs.values() if r.get("status") == "running"]
+        if running_recs:
+            if not messagebox.askyesno(
+                "Đang tải",
+                "Vẫn còn file đang tải (hoặc tạm dừng).\nĐóng app sẽ hủy và tự xóa toàn bộ dữ liệu tải dở?",
+            ):
+                return
+            for r in running_recs:
+                r["cancel_event"].set()
+                r["pause_event"].clear()
+            for r in running_recs:
+                th = r.get("thread")
+                if th and th.is_alive():
+                    th.join(timeout=1.5)
+                self._cleanup_job_disk_files(r)
         try:
             if os.path.exists(PORT_FILE):
                 os.remove(PORT_FILE)

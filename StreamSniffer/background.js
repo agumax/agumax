@@ -648,5 +648,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.action === "CLEAN_TEMP") {
+    sendNativeMessage({ action: "clean_temp" }).then((res) => sendResponse(res));
+    return true;
+  }
+
   return false;
 });

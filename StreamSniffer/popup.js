@@ -402,16 +402,40 @@ async function renderDownloadsView() {
   }
 
   const files = res.files || [];
-  if (files.length === 0) {
-    downloadsViewEl.innerHTML = `<div class="empty-state">Thư mục lưu đang trống:<br />${res.output_dir || ""}</div>`;
-    return;
-  }
-
   downloadsViewEl.innerHTML = "";
+  const dirRow = document.createElement("div");
+  dirRow.className = "sub-row";
+
   const dirLabel = document.createElement("div");
   dirLabel.className = "section-label";
+  dirLabel.style.flex = "1";
   dirLabel.textContent = res.output_dir || "Thư mục đã tải";
-  downloadsViewEl.appendChild(dirLabel);
+
+  const cleanBtn = document.createElement("button");
+  cleanBtn.className = "mini-btn";
+  cleanBtn.textContent = "🧹 Dọn file dở / tạm";
+  cleanBtn.title = "Xóa các file .downloading.mp4 và thư mục tạm còn sót";
+  cleanBtn.addEventListener("click", async () => {
+    const cRes = await chrome.runtime.sendMessage({ action: "CLEAN_TEMP" });
+    if (cRes && cRes.ok) {
+      showToast(cRes.message || "Đã dọn sạch file tạm!");
+      renderDownloadsView();
+    } else {
+      showToast((cRes && cRes.error) || "Không dọn được file tạm", true);
+    }
+  });
+
+  dirRow.appendChild(dirLabel);
+  dirRow.appendChild(cleanBtn);
+  downloadsViewEl.appendChild(dirRow);
+
+  if (files.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    empty.innerHTML = `Thư mục lưu đang trống:<br />${res.output_dir || ""}`;
+    downloadsViewEl.appendChild(empty);
+    return;
+  }
 
   for (const f of files) {
     const card = document.createElement("div");
@@ -424,12 +448,22 @@ async function renderDownloadsView() {
     titleEl.className = "stream-title";
     titleEl.textContent = f.name;
 
+    const badges = document.createElement("div");
+    badges.className = "badges";
+    if (f.partial) {
+      const pBadge = document.createElement("span");
+      pBadge.className = "badge badge-aes";
+      pBadge.textContent = "Đang dở";
+      badges.appendChild(pBadge);
+    }
+
     const sizeEl = document.createElement("span");
     sizeEl.className = "badge badge-dur";
     sizeEl.textContent = formatBytes(f.size) || "0 B";
+    badges.appendChild(sizeEl);
 
     top.appendChild(titleEl);
-    top.appendChild(sizeEl);
+    top.appendChild(badges);
 
     const controls = document.createElement("div");
     controls.className = "card-controls";

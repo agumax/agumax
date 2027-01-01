@@ -356,6 +356,7 @@ def main():
                                 "name": name,
                                 "size": st.st_size,
                                 "mtime": st.st_mtime,
+                                "partial": name.endswith(".downloading.mp4"),
                             }
                         )
                 files.sort(key=lambda x: x["mtime"], reverse=True)
@@ -374,6 +375,11 @@ def main():
                     send_message({"ok": True, "message": f"Đã xóa {name}"})
                 except Exception as e:
                     send_message({"ok": False, "error": str(e)})
+        elif action == "clean_temp":
+            from download_engine import cleanup_stale_temp_dirs
+            out_dir = _get_output_dir(cfg)
+            removed = cleanup_stale_temp_dirs(out_dir)
+            send_message({"ok": True, "removed": removed, "message": f"Đã dọn {removed} mục tạm/tải dở!"})
         else:
             send_message({"ok": False, "error": f"Unknown action: {action}"})
 
