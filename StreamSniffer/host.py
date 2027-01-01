@@ -77,12 +77,38 @@ def spawn_detached(cmd):
     subprocess.Popen(cmd, cwd=BASE_DIR, **kwargs)
 
 
+def _save_subtitles_sync(subtitles, filename, cfg, fallback_headers):
+    if not subtitles:
+        return []
+    import re
+    from subtitle_helper import download_subtitle_as_srt
+
+    output_dir = os.path.expanduser(cfg.get("output_dir", "~/Downloads/StreamSniffer"))
+    os.makedirs(output_dir, exist_ok=True)
+    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", filename).strip() or "video"
+    saved = []
+    for idx, sub in enumerate(subtitles):
+        sub_url = sub.get("url", "").strip()
+        if not sub_url:
+            continue
+        suffix = "" if idx == 0 else f".{idx + 1}"
+        out_srt = os.path.join(output_dir, f"{safe_name}{suffix}.srt")
+        sub_headers = sub.get("headers") or fallback_headers or {}
+        try:
+            if download_subtitle_as_srt(sub_url, sub_headers, out_srt, sub.get("format", "vtt")):
+                saved.append(out_srt)
+        except Exception:
+            pass
+    return saved
+
+
 def handle_download(msg, cfg):
     url = msg.get("url", "").strip()
     filename = msg.get("filename", "video").strip() or "video"
     stream_type = (msg.get("streamType") or "HTTP").upper()
     mode = (msg.get("mode") or "auto").lower()
     headers = msg.get("headers") or {}
+    subtitles = msg.get("subtitles") or []
 
     if not url:
         return {"ok": False, "error": "URL trống"}
@@ -101,9 +127,11 @@ def handle_download(msg, cfg):
             {"url": url, "filename": filename, "headers": headers}, ensure_ascii=False
         )
         spawn_detached([sys.executable, bridge_script, payload_b64])
+        saved_subs = _save_subtitles_sync(subtitles, filename, cfg, headers)
+        sub_note = f" + {os.path.basename(saved_subs[0])}" if saved_subs else ""
         return {
             "ok": True,
-            "message": f"Đã gửi sang iLoad ({os.path.basename(iload_exe)})!",
+            "message": f"Đã gửi sang iLoad ({os.path.basename(iload_exe)}){sub_note}!",
         }
 
     # HLS / M3U8 -> High-speed multi-threaded downloader
@@ -116,6 +144,7 @@ def handle_download(msg, cfg):
                 "filename": filename,
                 "headers": headers,
                 "streamType": stream_type,
+                "subtitles": subtitles,
             },
             f,
             ensure_ascii=False,
@@ -123,9 +152,10 @@ def handle_download(msg, cfg):
         )
 
     spawn_detached([sys.executable, hls_script, job_file])
+    sub_note = " + phụ đề .srt" if subtitles else ""
     return {
         "ok": True,
-        "message": f"Đang tải M3U8 đa luồng ({cfg.get('threads', 24)} luồng)...",
+        "message": f"Đang tải M3U8 đa luồng ({cfg.get('threads', 24)} luồng){sub_note}...",
     }
 
 
@@ -148,6 +178,20 @@ def main():
         elif action == "download":
             res = handle_download(msg, cfg)
             send_message(res)
+        elif action == "download_subtitle":
+            sub_url = msg.get("url", "").strip()
+            filename = msg.get("filename", "subtitle").strip() or "subtitle"
+            headers = msg.get("headers") or {}
+            saved = _save_subtitles_sync(
+                [{"url": sub_url, "format": msg.get("format", "vtt"), "headers": headers}],
+                filename,
+                cfg,
+                headers,
+            )
+            if saved:
+                send_message({"ok": True, "message": f"Đã lưu {os.path.basename(saved[0])}!"})
+            else:
+                send_message({"ok": False, "error": "Không tải được phụ đề"})
         else:
             send_message({"ok": False, "error": f"Unknown action: {action}"})
 

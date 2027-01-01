@@ -58,8 +58,24 @@ function parseM3U8(text, baseUrl) {
 
   if (isMaster) {
     const variants = [];
+    const embeddedSubtitles = [];
     for (let i = 0; i < lines.length; i++) {
-      if (lines[i].startsWith("#EXT-X-STREAM-INF:")) {
+      if (lines[i].startsWith("#EXT-X-MEDIA:") && lines[i].includes("TYPE=SUBTITLES")) {
+        const uriMatch = lines[i].match(/URI="([^"]+)"/i);
+        if (uriMatch) {
+          try {
+            const absSubUrl = new URL(uriMatch[1], baseUrl).href;
+            const nameMatch = lines[i].match(/NAME="([^"]+)"/i);
+            const langMatch = lines[i].match(/LANGUAGE="([^"]+)"/i);
+            embeddedSubtitles.push({
+              url: absSubUrl,
+              label: (nameMatch && nameMatch[1]) || (langMatch && langMatch[1]) || "Sub",
+              lang: (langMatch && langMatch[1]) || "",
+              format: "hls-sub"
+            });
+          } catch (_) {}
+        }
+      } else if (lines[i].startsWith("#EXT-X-STREAM-INF:")) {
         const attrs = lines[i].slice("#EXT-X-STREAM-INF:".length);
         const resMatch = attrs.match(/RESOLUTION=(\d+x\d+)/i);
         const bwMatch = attrs.match(/BANDWIDTH=(\d+)/i);
@@ -93,7 +109,7 @@ function parseM3U8(text, baseUrl) {
       }
     }
     variants.sort((a, b) => (b.height || b.bandwidth) - (a.height || a.bandwidth));
-    return { kind: "master", variants, durationSec: 0, hasEncryption };
+    return { kind: "master", variants, embeddedSubtitles, durationSec: 0, hasEncryption };
   }
 
   // Media playlist
@@ -111,6 +127,7 @@ function parseM3U8(text, baseUrl) {
   return {
     kind: "media",
     variants: [],
+    embeddedSubtitles: [],
     durationSec,
     durationText: formatDuration(durationSec),
     segmentCount,
@@ -170,6 +187,54 @@ async function upsertStream(tabId, streamInfo) {
   await saveTabStreams(tabId, streams);
 }
 
+async function getTabSubtitles(tabId) {
+  const key = `tab_${tabId}_subs`;
+  const data = await chrome.storage.session.get(key);
+  return Array.isArray(data[key]) ? data[key] : [];
+}
+
+async function saveTabSubtitles(tabId, subs) {
+  const key = `tab_${tabId}_subs`;
+  await chrome.storage.session.set({ [key]: subs });
+}
+
+function guessSubtitleLabel(url, explicitLabel) {
+  if (explicitLabel) return explicitLabel;
+  const clean = url.split("?")[0];
+  const file = clean.split("/").pop() || "sub";
+  const lower = url.toLowerCase();
+  let lang = "";
+  if (/\b(vi|vie|viet|vietnamese)\b/i.test(lower)) lang = "VI";
+  else if (/\b(en|eng|english)\b/i.test(lower)) lang = "EN";
+  else if (/\b(zh|chi|cn|chs|cht)\b/i.test(lower)) lang = "ZH";
+  const extMatch = file.match(/\.(vtt|srt|ass|ssa)$/i);
+  const ext = extMatch ? extMatch[1].toUpperCase() : "SUB";
+  return lang ? `${lang} (${ext})` : `${file.slice(0, 24)} (${ext})`;
+}
+
+async function upsertSubtitle(tabId, subInfo) {
+  if (tabId < 0 || !subInfo || !subInfo.url) return;
+  const subs = await getTabSubtitles(tabId);
+  const idx = subs.findIndex((s) => s.url === subInfo.url);
+  const entry = {
+    url: subInfo.url,
+    label: guessSubtitleLabel(subInfo.url, subInfo.label),
+    format: subInfo.format || "vtt",
+    headers: subInfo.headers || {}
+  };
+  if (idx >= 0) {
+    subs[idx] = {
+      ...subs[idx],
+      ...entry,
+      headers: { ...(subs[idx].headers || {}), ...(entry.headers || {}) }
+    };
+  } else {
+    subs.unshift(entry);
+    if (subs.length > 20) subs.length = 20;
+  }
+  await saveTabSubtitles(tabId, subs);
+}
+
 function getHeaderValue(headers, name) {
   if (!Array.isArray(headers)) return "";
   const lower = name.toLowerCase();
@@ -179,7 +244,7 @@ function getHeaderValue(headers, name) {
 
 function looksLikeSegmentUrl(url) {
   const clean = url.split("?")[0].toLowerCase();
-  return /\.(ts|m4s|aac|vtt|srt|key)$/i.test(clean);
+  return /\.(ts|m4s|aac|key)$/i.test(clean);
 }
 
 // 1. Capture outgoing request headers
@@ -220,6 +285,18 @@ chrome.webRequest.onHeadersReceived.addListener(
       requestHeadersByReqId.get(details.requestId) ||
       requestHeadersByUrl.get(url) ||
       {};
+
+    const isSubtitle =
+      /\.(vtt|srt|ass|ssa)$/i.test(cleanUrl) ||
+      contentType.includes("text/vtt") ||
+      contentType.includes("subrip");
+
+    if (isSubtitle && !/\/(seg|chunk|part)[-_]?\d+\.vtt$/i.test(cleanUrl)) {
+      const extMatch = cleanUrl.match(/\.(vtt|srt|ass|ssa)$/i);
+      const format = extMatch ? extMatch[1].toLowerCase() : "vtt";
+      upsertSubtitle(details.tabId, { url, format, headers });
+      return;
+    }
 
     const isM3U8 =
       cleanUrl.endsWith(".m3u8") ||
@@ -274,6 +351,9 @@ chrome.webRequest.onHeadersReceived.addListener(
                 durationText: parsed.durationText || "",
                 hasEncryption: parsed.hasEncryption
               });
+              for (const sub of parsed.embeddedSubtitles || []) {
+                await upsertSubtitle(details.tabId, { ...sub, headers });
+              }
             }
           }
         } catch (_) {}
@@ -286,12 +366,13 @@ chrome.webRequest.onHeadersReceived.addListener(
 
 // Tab lifecycle cleanup
 chrome.tabs.onRemoved.addListener((tabId) => {
-  chrome.storage.session.remove(`tab_${tabId}`);
+  chrome.storage.session.remove([`tab_${tabId}`, `tab_${tabId}_subs`]);
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.url) {
     saveTabStreams(tabId, []);
+    saveTabSubtitles(tabId, []);
   }
 });
 
@@ -327,29 +408,53 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const parsed = parseM3U8(msg.playlistText || "", msg.url);
     const title = sanitizeFilename(msg.pageTitle || sender.tab.title || "video");
 
-    upsertStream(tabId, {
+    (async () => {
+      await upsertStream(tabId, {
+        url: msg.url,
+        streamType: parsed.kind === "master" ? "HLS" : "M3U8",
+        title,
+        pageUrl: msg.pageUrl || sender.tab.url || "",
+        contentType: "application/vnd.apple.mpegurl",
+        contentLength: 0,
+        headers,
+        variants: parsed.variants,
+        durationSec: parsed.durationSec,
+        durationText: parsed.durationText || "",
+        hasEncryption: parsed.hasEncryption
+      });
+      for (const sub of parsed.embeddedSubtitles || []) {
+        await upsertSubtitle(tabId, { ...sub, headers });
+      }
+      sendResponse({ ok: true });
+    })();
+    return true;
+  }
+
+  if (msg.action === "SNIFFED_SUBTITLE" && sender.tab && sender.tab.id >= 0) {
+    const tabId = sender.tab.id;
+    const headers = requestHeadersByUrl.get(msg.url) || {
+      Referer: msg.pageUrl || sender.tab.url || ""
+    };
+    upsertSubtitle(tabId, {
       url: msg.url,
-      streamType: parsed.kind === "master" ? "HLS" : "M3U8",
-      title,
-      pageUrl: msg.pageUrl || sender.tab.url || "",
-      contentType: "application/vnd.apple.mpegurl",
-      contentLength: 0,
-      headers,
-      variants: parsed.variants,
-      durationSec: parsed.durationSec,
-      durationText: parsed.durationText || "",
-      hasEncryption: parsed.hasEncryption
+      format: "vtt",
+      headers
     }).then(() => sendResponse({ ok: true }));
     return true;
   }
 
   if (msg.action === "GET_STREAMS") {
-    getTabStreams(msg.tabId).then((streams) => sendResponse({ ok: true, streams }));
+    Promise.all([getTabStreams(msg.tabId), getTabSubtitles(msg.tabId)]).then(
+      ([streams, subtitles]) => sendResponse({ ok: true, streams, subtitles })
+    );
     return true;
   }
 
   if (msg.action === "CLEAR_STREAMS") {
-    saveTabStreams(msg.tabId, []).then(() => sendResponse({ ok: true }));
+    Promise.all([
+      saveTabStreams(msg.tabId, []),
+      saveTabSubtitles(msg.tabId, [])
+    ]).then(() => sendResponse({ ok: true }));
     return true;
   }
 
@@ -365,6 +470,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       url: msg.url,
       filename: sanitizeFilename(msg.filename),
       streamType: msg.streamType || "HLS",
+      headers: msg.headers || {},
+      subtitles: Array.isArray(msg.subtitles) ? msg.subtitles : []
+    }).then((res) => sendResponse(res));
+    return true;
+  }
+
+  if (msg.action === "DOWNLOAD_SUBTITLE") {
+    sendNativeMessage({
+      action: "download_subtitle",
+      url: msg.url,
+      filename: sanitizeFilename(msg.filename),
+      format: msg.format || "vtt",
       headers: msg.headers || {}
     }).then((res) => sendResponse(res));
     return true;

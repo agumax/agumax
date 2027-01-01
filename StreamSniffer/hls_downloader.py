@@ -123,7 +123,28 @@ def main():
     print(f"URL : {url[:90]}...")
     print("==================================================")
 
+    subtitles = job.get("subtitles") or []
+
+    def download_job_subtitles():
+        if not subtitles:
+            return
+        from subtitle_helper import download_subtitle_as_srt
+        for idx, sub in enumerate(subtitles):
+            sub_url = (sub.get("url") or "").strip()
+            if not sub_url:
+                continue
+            suffix = "" if idx == 0 else f".{idx + 1}"
+            out_srt = os.path.join(output_dir, f"{filename}{suffix}.srt")
+            sub_headers = sub.get("headers") or headers
+            try:
+                if download_subtitle_as_srt(sub_url, sub_headers, out_srt, sub.get("format", "vtt")):
+                    print(f"[Phu de] Da luu: {out_srt}")
+            except Exception as se:
+                print(f"[Phu de] Loi tai {sub_url}: {se}")
+
     try:
+        download_job_subtitles()
+
         # Optional: use N_m3u8DL-RE if installed on PATH
         if shutil.which(n_m3u8dl):
             cmd = [

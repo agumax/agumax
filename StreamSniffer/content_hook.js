@@ -7,14 +7,16 @@
       if (!url || typeof url !== "string") return;
       if (typeof bodyText !== "string") return;
       const trimmed = bodyText.trimStart();
-      if (!trimmed.startsWith("#EXTM3U")) return;
+      const isM3U8 = trimmed.startsWith("#EXTM3U");
+      const isVTT = trimmed.startsWith("WEBVTT");
+      if (!isM3U8 && !isVTT) return;
 
       window.postMessage(
         {
           __streamSniffer: true,
-          type: "M3U8_SNIFFED",
+          type: isM3U8 ? "M3U8_SNIFFED" : "SUBTITLE_SNIFFED",
           url: new URL(url, window.location.href).href,
-          playlistText: bodyText.slice(0, 200000),
+          playlistText: isM3U8 ? bodyText.slice(0, 200000) : "",
           pageUrl: window.location.href,
           pageTitle: document.title || ""
         },
@@ -53,7 +55,8 @@
           clone
             .text()
             .then((text) => {
-              if (text && text.trimStart().startsWith("#EXTM3U")) {
+              const t = text ? text.trimStart() : "";
+              if (t.startsWith("#EXTM3U") || t.startsWith("WEBVTT")) {
                 notify(response.url || reqUrl, text);
               }
             })
@@ -78,7 +81,8 @@
       try {
         if (this.responseType === "" || this.responseType === "text") {
           const text = this.responseText;
-          if (text && text.trimStart().startsWith("#EXTM3U")) {
+          const t = text ? text.trimStart() : "";
+          if (t.startsWith("#EXTM3U") || t.startsWith("WEBVTT")) {
             notify(this.responseURL || this.__ssUrl, text);
           }
         }

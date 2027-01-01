@@ -17,8 +17,8 @@ Tất cả gói gọn trong **1 thư mục duy nhất**: `StreamSniffer/`.
 
 ## Cách dùng
 - Mở trang web xem phim (ví dụ `film4k.pl`) và bấm **Play**.
-- Mở popup **StreamSniffer Pro**, chọn độ phân giải (`1080p`, `720p`, ...):
-  - **⬇ Download**: Link `M3U8/HLS` tải 24 luồng song song + ghép `.mp4`; link `HTTP/MP4` đẩy thẳng sang `C:\Program Files\iLoad`.
-  - **iLoad**: Gửi thẳng URL sang `C:\Program Files\iLoad`.
+- Mở popup **StreamSniffer Pro**, chọn độ phân giải (`1080p`, `720p`, ...) và phụ đề đi kèm (nếu có):
+  - **⬇ Download** (hoặc **⬇ Download + Sub**): Link `M3U8/HLS` tải 24 luồng song song + ghép `.mp4`; link `HTTP/MP4` đẩy thẳng sang `C:\Program Files\iLoad`. Phụ đề bắt được (`.vtt`, `.srt`, HLS subtitle) sẽ tự động tải về, chuyển sang chuẩn **`.srt`** và đặt **cùng tên với file phim**.
+  - **iLoad**: Gửi thẳng URL sang `C:\Program Files\iLoad` (và tự lưu kèm phụ đề `.srt`).
   - **📋**: Copy lệnh `ffmpeg` kèm đầy đủ Headers.
 - Tuỳ chỉnh đường dẫn `iLoad`, số luồng (`threads`), hoặc thư mục lưu (`output_dir`) trong `StreamSniffer/config.json`.

@@ -5,7 +5,7 @@ window.addEventListener("message", (event) => {
 
   try {
     chrome.runtime.sendMessage({
-      action: "SNIFFED_M3U8",
+      action: data.type === "SUBTITLE_SNIFFED" ? "SNIFFED_SUBTITLE" : "SNIFFED_M3U8",
       url: data.url,
       playlistText: data.playlistText,
       pageUrl: data.pageUrl,

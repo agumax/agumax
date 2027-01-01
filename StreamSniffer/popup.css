@@ -251,3 +251,37 @@ body {
 .hidden {
   display: none;
 }
+
+.sub-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.sub-select {
+  flex: 1;
+  background: #16191e;
+  color: #cbd5e1;
+  border: 1px solid #3b434e;
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 11px;
+}
+
+.section-label {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: #94a3b8;
+  margin-top: 4px;
+  padding: 0 2px;
+}
+
+.badge-sub {
+  background: #10b981;
+  color: #022c22;
+}
+

@@ -51,18 +51,31 @@ async function checkNativeHost() {
   }
 }
 
-function renderStreams(streams) {
-  if (!streams || streams.length === 0) {
+function sortSubtitlesPreferVietnamese(subtitles) {
+  const list = [...(subtitles || [])];
+  list.sort((a, b) => {
+    const aVi = /\b(vi|vie|viet)\b/i.test(`${a.label} ${a.url}`) ? 1 : 0;
+    const bVi = /\b(vi|vie|viet)\b/i.test(`${b.label} ${b.url}`) ? 1 : 0;
+    return bVi - aVi;
+  });
+  return list;
+}
+
+function renderStreams(streams, subtitles = []) {
+  const sortedSubs = sortSubtitlesPreferVietnamese(subtitles);
+
+  if ((!streams || streams.length === 0) && sortedSubs.length === 0) {
     streamListEl.innerHTML = `
       <div class="empty-state">
-        Chưa bắt được stream nào ở tab này.<br />
+        Chưa bắt được stream hay phụ đề nào ở tab này.<br />
         Hãy bấm Play video trên trang web rồi mở lại.
       </div>`;
     return;
   }
 
   streamListEl.innerHTML = "";
-  for (const stream of streams) {
+
+  for (const stream of streams || []) {
     const card = document.createElement("div");
     card.className = "stream-card";
 
@@ -103,6 +116,35 @@ function renderStreams(streams) {
     urlEl.textContent = stream.url;
     urlEl.title = stream.url;
 
+    // Subtitle selector row (auto-selects first subtitle if available)
+    let subSelect = null;
+    let subRow = null;
+    if (sortedSubs.length > 0) {
+      subRow = document.createElement("div");
+      subRow.className = "sub-row";
+
+      const subLbl = document.createElement("span");
+      subLbl.textContent = "Phụ đề (.srt):";
+
+      subSelect = document.createElement("select");
+      subSelect.className = "sub-select";
+
+      for (let i = 0; i < sortedSubs.length; i++) {
+        const opt = document.createElement("option");
+        opt.value = String(i);
+        opt.textContent = `${sortedSubs[i].label} → .srt`;
+        subSelect.appendChild(opt);
+      }
+
+      const noneOpt = document.createElement("option");
+      noneOpt.value = "-1";
+      noneOpt.textContent = "Không tải phụ đề";
+      subSelect.appendChild(noneOpt);
+
+      subRow.appendChild(subLbl);
+      subRow.appendChild(subSelect);
+    }
+
     const controls = document.createElement("div");
     controls.className = "card-controls";
 
@@ -128,20 +170,29 @@ function renderStreams(streams) {
       return opt ? opt.textContent.split(" ")[0] : "";
     };
 
+    const getSelectedSubtitles = () => {
+      if (!subSelect) return [];
+      const idx = parseInt(subSelect.value, 10);
+      if (isNaN(idx) || idx < 0 || !sortedSubs[idx]) return [];
+      return [sortedSubs[idx]];
+    };
+
     const downloadBtn = document.createElement("button");
     downloadBtn.className = "btn-primary";
-    downloadBtn.textContent = "⬇ Download";
+    downloadBtn.textContent = sortedSubs.length > 0 ? "⬇ Download + Sub" : "⬇ Download";
     downloadBtn.addEventListener("click", async () => {
       const targetUrl = getSelectedUrl();
       const qLabel = getSelectedLabel();
       const finalName = qLabel ? `${stream.title}_${qLabel}` : stream.title;
+      const chosenSubs = getSelectedSubtitles();
       const res = await chrome.runtime.sendMessage({
         action: "DOWNLOAD_STREAM",
         mode: "auto",
         url: targetUrl,
         filename: finalName,
         streamType: stream.streamType,
-        headers: stream.headers || {}
+        headers: stream.headers || {},
+        subtitles: chosenSubs
       });
       if (res && res.ok) {
         showToast(res.message || "Đã bắt đầu tải tốc độ cao!");
@@ -156,18 +207,20 @@ function renderStreams(streams) {
     const iloadBtn = document.createElement("button");
     iloadBtn.className = "btn-secondary";
     iloadBtn.textContent = "iLoad";
-    iloadBtn.title = "Gửi thẳng sang C:\\Program Files\\iLoad";
+    iloadBtn.title = "Gửi thẳng sang C:\\Program Files\\iLoad (kèm tải phụ đề .srt)";
     iloadBtn.addEventListener("click", async () => {
       const targetUrl = getSelectedUrl();
       const qLabel = getSelectedLabel();
       const finalName = qLabel ? `${stream.title}_${qLabel}` : stream.title;
+      const chosenSubs = getSelectedSubtitles();
       const res = await chrome.runtime.sendMessage({
         action: "DOWNLOAD_STREAM",
         mode: "iload",
         url: targetUrl,
         filename: finalName,
         streamType: stream.streamType,
-        headers: stream.headers || {}
+        headers: stream.headers || {},
+        subtitles: chosenSubs
       });
       if (res && res.ok) {
         showToast(res.message || "Đã gửi URL sang iLoad!");
@@ -196,8 +249,74 @@ function renderStreams(streams) {
 
     card.appendChild(top);
     card.appendChild(urlEl);
+    if (subRow) card.appendChild(subRow);
     card.appendChild(controls);
     streamListEl.appendChild(card);
+  }
+
+  // Standalone subtitles section
+  if (sortedSubs.length > 0) {
+    const label = document.createElement("div");
+    label.className = "section-label";
+    label.textContent = `Phụ đề bắt được (${sortedSubs.length})`;
+    streamListEl.appendChild(label);
+
+    const defaultTitle =
+      streams && streams[0] && streams[0].title ? streams[0].title : "subtitle";
+
+    for (const sub of sortedSubs) {
+      const card = document.createElement("div");
+      card.className = "stream-card";
+
+      const top = document.createElement("div");
+      top.className = "card-top";
+
+      const titleEl = document.createElement("div");
+      titleEl.className = "stream-title";
+      titleEl.textContent = `${defaultTitle}.srt`;
+
+      const badges = document.createElement("div");
+      badges.className = "badges";
+      const subBadge = document.createElement("span");
+      subBadge.className = "badge badge-sub";
+      subBadge.textContent = sub.label || "SUB";
+      badges.appendChild(subBadge);
+
+      top.appendChild(titleEl);
+      top.appendChild(badges);
+
+      const urlEl = document.createElement("div");
+      urlEl.className = "stream-url";
+      urlEl.textContent = sub.url;
+      urlEl.title = sub.url;
+
+      const controls = document.createElement("div");
+      controls.className = "card-controls";
+
+      const dlSubBtn = document.createElement("button");
+      dlSubBtn.className = "btn-secondary";
+      dlSubBtn.textContent = "⬇ Tải riêng file .srt";
+      dlSubBtn.addEventListener("click", async () => {
+        const res = await chrome.runtime.sendMessage({
+          action: "DOWNLOAD_SUBTITLE",
+          url: sub.url,
+          filename: defaultTitle,
+          format: sub.format || "vtt",
+          headers: sub.headers || {}
+        });
+        if (res && res.ok) {
+          showToast(res.message || `Đã lưu ${defaultTitle}.srt!`);
+        } else {
+          showToast((res && res.error) || "Lỗi tải phụ đề", true);
+        }
+      });
+
+      controls.appendChild(dlSubBtn);
+      card.appendChild(top);
+      card.appendChild(urlEl);
+      card.appendChild(controls);
+      streamListEl.appendChild(card);
+    }
   }
 }
 
@@ -213,7 +332,7 @@ async function init() {
     tabId: currentTabId
   });
   if (res && res.ok) {
-    renderStreams(res.streams);
+    renderStreams(res.streams, res.subtitles || []);
   }
 }
 
@@ -223,7 +342,7 @@ clearBtn.addEventListener("click", async () => {
     action: "CLEAR_STREAMS",
     tabId: currentTabId
   });
-  renderStreams([]);
+  renderStreams([], []);
 });
 
 init();
