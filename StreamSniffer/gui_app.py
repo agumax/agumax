@@ -847,8 +847,8 @@ class StreamSnifferApp:
     def _build_window(self):
         self.root.title("StreamSniffer — Trình quản lý tải xuống")
         self.root.configure(bg=BG_APP)
-        self.root.geometry("1180x720")
-        self.root.minsize(960, 600)
+        self.root.geometry("1200x760")
+        self.root.minsize(960, 640)
 
         # Root container: top content + bottom statusbar
         main_wrap = tk.Frame(self.root, bg=BG_APP)
@@ -873,13 +873,13 @@ class StreamSnifferApp:
 
     def _build_sidebar(self):
         # Brand header
-        brand = tk.Frame(self.sidebar, bg=BG_SIDEBAR, padx=14, pady=10)
+        brand = tk.Frame(self.sidebar, bg=BG_SIDEBAR, padx=14, pady=8)
         brand.pack(fill="x")
 
-        logo_box = tk.Canvas(brand, width=30, height=30, bg=BG_SIDEBAR, highlightthickness=0)
+        logo_box = tk.Canvas(brand, width=28, height=28, bg=BG_SIDEBAR, highlightthickness=0)
         logo_box.pack(side="left")
-        logo_box.create_oval(2, 2, 28, 28, fill=ACCENT_ORANGE, outline="")
-        logo_box.create_text(15, 15, text="↓", fill="#FFFFFF", font=(FONT_FAMILY, 12, "bold"))
+        logo_box.create_oval(1, 1, 27, 27, fill=ACCENT_ORANGE, outline="")
+        logo_box.create_text(14, 14, text="↓", fill="#FFFFFF", font=(FONT_FAMILY, 12, "bold"))
 
         title_col = tk.Frame(brand, bg=BG_SIDEBAR, padx=10)
         title_col.pack(side="left", fill="x")
@@ -899,14 +899,15 @@ class StreamSnifferApp:
             activeforeground="#FFFFFF",
             relief="flat",
             font=(FONT_FAMILY, 10, "bold"),
-            pady=6,
+            pady=5,
             cursor="hand2",
         )
         self.add_btn.pack(fill="x")
 
         # Pack bottom-left speed sparkline card FIRST so it is always pinned at bottom
-        spark_card = tk.Frame(self.sidebar, bg=BG_CARD, padx=12, pady=8, highlightthickness=1, highlightbackground=BG_BORDER)
-        spark_card.pack(side="bottom", fill="x", padx=12, pady=(4, 10))
+        spark_card = tk.Frame(self.sidebar, bg=BG_CARD, padx=12, pady=7, highlightthickness=1, highlightbackground=BG_BORDER)
+        spark_card.pack(side="bottom", fill="x", padx=12, pady=(2, 8))
+        self.spark_card = spark_card
 
         spark_top = tk.Frame(spark_card, bg=BG_CARD)
         spark_top.pack(fill="x")
@@ -914,20 +915,20 @@ class StreamSnifferApp:
         self.spark_speed_lbl = tk.Label(spark_top, text="0 B/s", fg=ACCENT_ORANGE, bg=BG_CARD, font=(FONT_FAMILY, 9, "bold"))
         self.spark_speed_lbl.pack(side="right")
 
-        self.spark_canvas = tk.Canvas(spark_card, width=176, height=36, bg=BG_CARD, highlightthickness=0)
-        self.spark_canvas.pack(fill="x", pady=(4, 0))
+        self.spark_canvas = tk.Canvas(spark_card, width=176, height=30, bg=BG_CARD, highlightthickness=0)
+        self.spark_canvas.pack(fill="x", pady=(3, 0))
 
         # Stacked navigation sections
-        nav_area = tk.Frame(self.sidebar, bg=BG_SIDEBAR, padx=10, pady=6)
+        nav_area = tk.Frame(self.sidebar, bg=BG_SIDEBAR, padx=10, pady=4)
         nav_area.pack(fill="both", expand=True)
 
-        self._add_nav_section(nav_area, "TẢI XUỐNG", top_pad=2)
+        self._add_nav_section(nav_area, "TẢI XUỐNG", top_pad=1)
         self._add_nav_item(nav_area, "scope", "all", "◫", "Tất cả")
         self._add_nav_item(nav_area, "scope", "downloading", "↓", "Đang tải")
         self._add_nav_item(nav_area, "scope", "completed", "✓", "Hoàn tất")
         self._add_nav_item(nav_area, "scope", "incomplete", "⏸", "Chưa xong")
 
-        self._add_nav_section(nav_area, "DANH MỤC", top_pad=8)
+        self._add_nav_section(nav_area, "DANH MỤC", top_pad=5)
         self._add_nav_item(nav_area, "cat", "video", "🎬", "Video")
         self._add_nav_item(nav_area, "cat", "audio", "♪", "Nhạc")
         self._add_nav_item(nav_area, "cat", "document", "📄", "Tài liệu")
@@ -936,10 +937,11 @@ class StreamSnifferApp:
         self._add_nav_item(nav_area, "cat", "image", "🖼", "Hình ảnh")
         self._add_nav_item(nav_area, "cat", "other", "📦", "Khác")
 
-        self._add_nav_section(nav_area, "CÔNG CỤ", top_pad=8)
+        self._add_nav_section(nav_area, "CÔNG CỤ", top_pad=5)
 
-        ext_btn = tk.Frame(nav_area, bg=BG_SIDEBAR, padx=8, pady=4, cursor="hand2")
-        ext_btn.pack(fill="x", pady=1)
+        ext_btn = tk.Frame(nav_area, bg=BG_SIDEBAR, padx=8, pady=2, cursor="hand2")
+        ext_btn.pack(fill="x", pady=0)
+        self.ext_btn = ext_btn
         dot = tk.Label(ext_btn, text="●", fg=COLOR_GREEN, bg=BG_SIDEBAR, font=(FONT_FAMILY, 8))
         dot.pack(side="left", padx=(0, 6))
         ext_lbl = tk.Label(ext_btn, text="Tiện ích trình duyệt", fg=TEXT_SECONDARY, bg=BG_SIDEBAR, font=(FONT_FAMILY, 9), anchor="w")
@@ -947,8 +949,9 @@ class StreamSnifferApp:
         for w in (ext_btn, dot, ext_lbl):
             w.bind("<Button-1>", lambda _e: self._show_extension_info())
 
-        cfg_btn = tk.Frame(nav_area, bg=BG_SIDEBAR, padx=8, pady=4, cursor="hand2")
-        cfg_btn.pack(fill="x", pady=1)
+        cfg_btn = tk.Frame(nav_area, bg=BG_SIDEBAR, padx=8, pady=2, cursor="hand2")
+        cfg_btn.pack(fill="x", pady=0)
+        self.cfg_btn = cfg_btn
         cfg_ico = tk.Label(cfg_btn, text="⚙", fg=TEXT_MUTED, bg=BG_SIDEBAR, font=(FONT_FAMILY, 9))
         cfg_ico.pack(side="left", padx=(0, 7))
         cfg_lbl = tk.Label(cfg_btn, text="Cài đặt", fg=TEXT_SECONDARY, bg=BG_SIDEBAR, font=(FONT_FAMILY, 9), anchor="w")
@@ -962,20 +965,20 @@ class StreamSnifferApp:
             text=title,
             fg=TEXT_MUTED,
             bg=BG_SIDEBAR,
-            font=(FONT_FAMILY, 8, "bold"),
+            font=(FONT_FAMILY, 7, "bold"),
             anchor="w",
             padx=8,
-        ).pack(fill="x", pady=(top_pad, 2))
+        ).pack(fill="x", pady=(top_pad, 1))
 
     def _add_nav_item(self, parent, kind: str, key: str, icon: str, label: str):
-        row = tk.Frame(parent, bg=BG_SIDEBAR, padx=8, pady=3, cursor="hand2")
-        row.pack(fill="x", pady=1)
+        row = tk.Frame(parent, bg=BG_SIDEBAR, padx=8, pady=2, cursor="hand2")
+        row.pack(fill="x", pady=0)
 
         ico_lbl = tk.Label(row, text=icon, fg=TEXT_MUTED, bg=BG_SIDEBAR, font=(FONT_FAMILY, 9), width=2)
         ico_lbl.pack(side="left")
         txt_lbl = tk.Label(row, text=label, fg=TEXT_SECONDARY, bg=BG_SIDEBAR, font=(FONT_FAMILY, 9), anchor="w")
         txt_lbl.pack(side="left", fill="x", expand=True, padx=(4, 0))
-        cnt_lbl = tk.Label(row, text="0", fg=TEXT_MUTED, bg=BG_PILL_MUTED, font=(FONT_FAMILY, 8, "bold"), padx=6, pady=1)
+        cnt_lbl = tk.Label(row, text="0", fg=TEXT_MUTED, bg=BG_PILL_MUTED, font=(FONT_FAMILY, 8, "bold"), padx=6, pady=0)
         cnt_lbl.pack(side="right")
 
         for widget in (row, ico_lbl, txt_lbl, cnt_lbl):

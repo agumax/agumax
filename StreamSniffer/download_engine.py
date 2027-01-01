@@ -751,6 +751,31 @@ def _download_track(label, m3u8_text, base_url, headers, work_dir, prefix, threa
             eta_sec=0,
         )
 
+    # Drop pure decoy segments (e.g. standalone PNG/garbage with zero TS sync bytes or fMP4 boxes)
+    # when at least one valid media segment is present
+    def _is_valid_media_seg(fpath):
+        try:
+            with open(fpath, "rb") as sf:
+                head = sf.read(64)
+            if not head:
+                return False
+            if parsed["is_fmp4"]:
+                return len(head) >= 8 and head[4:8] in (b"ftyp", b"styp", b"sidx", b"moof", b"moov", b"free", b"mdat", b"emsg")
+            return head[0] == 0x47
+        except Exception:
+            return False
+
+    if not encrypted:
+        seg_paths = [os.path.join(work_dir, seg_names[i]) for i in range(len(seg_names))]
+        valid_flags = [_is_valid_media_seg(p) for p in seg_paths]
+        if any(valid_flags) and not all(valid_flags):
+            for p, ok in zip(seg_paths, valid_flags):
+                if not ok:
+                    try:
+                        os.remove(p)
+                    except Exception:
+                        pass
+
     local_m3u8_name = f"{prefix}_local.m3u8"
     local_m3u8_path = os.path.join(work_dir, local_m3u8_name)
     cur_seg = 0
@@ -964,12 +989,16 @@ def cleanup_stale_temp_dirs(output_dir=None):
     if output_dir and os.path.isdir(output_dir):
         try:
             for name in os.listdir(output_dir):
-                if ".downloading." in name:
+                full = os.path.join(output_dir, name)
+                if ".downloading." in name and os.path.isfile(full):
                     try:
-                        os.remove(os.path.join(output_dir, name))
+                        os.remove(full)
                         removed += 1
                     except Exception:
                         pass
+                elif (name.startswith("ss_hls_") or name.startswith("ss_http_")) and os.path.isdir(full):
+                    shutil.rmtree(full, ignore_errors=True)
+                    removed += 1
         except Exception:
             pass
     return removed
@@ -1118,12 +1147,21 @@ def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None)
         expected_dur = 0.0
 
         if text.lstrip().startswith("#EXTM3U"):
-            tmp_dir = tempfile.mkdtemp(prefix="ss_hls_")
+            tmp_dir = tempfile.mkdtemp(prefix="ss_hls_", dir=output_dir)
+            seg0_magic = ""
             try:
                 v_local, expected_dur, v_bytes = _download_track(
                     "Video", text, target_url, headers, tmp_dir, "v", threads, progress_cb, cancel_event, pause_event
                 )
                 tracks_downloaded = True
+                try:
+                    v_segs = sorted(n for n in os.listdir(tmp_dir) if n.startswith("v_seg_"))
+                    if v_segs:
+                        with open(os.path.join(tmp_dir, v_segs[0]), "rb") as sf:
+                            seg0_magic = sf.read(16).hex()
+                except Exception:
+                    pass
+
                 a_local = None
                 if audio_url:
                     try:
@@ -1136,12 +1174,13 @@ def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None)
                         pass
 
                 wait_if_paused(pause_event, cancel_event)
+                faststart_flags = ["-movflags", "+faststart"] if v_bytes < (1024 * 1024 * 1024) else []
                 if progress_cb:
                     progress_cb(
                         pct=99.0,
                         downloaded_mb=v_bytes / (1024 * 1024),
                         speed_mb=0,
-                        detail="Đang ghép FFmpeg (+faststart)...",
+                        detail="Đang ghép FFmpeg...",
                         status="Đang ghép MP4",
                         eta_sec=0,
                     )
@@ -1150,8 +1189,9 @@ def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None)
                 if sys.platform == "win32":
                     kw["creationflags"] = subprocess.CREATE_NO_WINDOW
 
-                def _try_mux(mux_cmd):
+                def _try_mux(mux_cmd, target_out=None):
                     nonlocal mux_err
+                    tgt = target_out or staging_file
                     res = subprocess.run(
                         mux_cmd,
                         cwd=tmp_dir,
@@ -1162,10 +1202,12 @@ def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None)
                         **kw,
                     )
                     if res.returncode == 0:
-                        valid, reason = verify_mp4_with_ffprobe(staging_file, ffmpeg_bin, expected_dur)
+                        valid, reason = verify_mp4_with_ffprobe(tgt, ffmpeg_bin, expected_dur)
                         if valid:
                             return True
-                        mux_err = reason
+                        fsize = os.path.getsize(tgt) if os.path.isfile(tgt) else 0
+                        tail = [l.strip() for l in (res.stderr or "").splitlines() if l.strip()][-3:]
+                        mux_err = f"{reason} (size={fsize}B | {' | '.join(tail)})"
                     else:
                         tail = [l.strip() for l in (res.stderr or "").splitlines() if l.strip()][-3:]
                         mux_err = " | ".join(tail) or f"exit {res.returncode}"
@@ -1196,7 +1238,7 @@ def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None)
                     ]
                 else:
                     cmd += ["-map", "0:V?", "-map", "0:a?"]
-                cmd += ["-sn", "-dn", "-c", "copy", "-fflags", "+genpts", "-movflags", "+faststart", "-f", "mp4", staging_file]
+                cmd += ["-sn", "-dn", "-c", "copy", "-fflags", "+genpts"] + faststart_flags + ["-f", "mp4", staging_file]
                 mux_ok = _try_mux(cmd)
 
                 def _probe_and_mux_real_video(src_v, src_a, hls_flags=False, force_ts=False):
@@ -1204,7 +1246,7 @@ def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None)
                     if not (os.path.isfile(ffprobe_bin) or shutil.which(ffprobe_bin)):
                         return False
                     try:
-                        p_cmd = [ffprobe_bin, "-v", "error"]
+                        p_cmd = [ffprobe_bin, "-v", "error", "-probesize", "50M", "-analyzeduration", "20M"]
                         if hls_flags:
                             p_cmd += ["-allowed_extensions", "ALL", "-protocol_whitelist", "file,crypto,data"]
                         elif force_ts:
@@ -1217,7 +1259,7 @@ def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None)
                             text=True,
                             encoding="utf-8",
                             errors="replace",
-                            timeout=20,
+                            timeout=30,
                             **kw,
                         )
                         strms = json.loads(pr.stdout or "{}").get("streams") or []
@@ -1229,7 +1271,7 @@ def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None)
                         ]
                         if not v_idxs:
                             return False
-                        base_c = [ffmpeg_bin, "-y"]
+                        base_c = [ffmpeg_bin, "-y", "-probesize", "50M", "-analyzeduration", "20M"]
                         if hls_flags:
                             base_c += ["-allowed_extensions", "ALL", "-protocol_whitelist", "file,crypto,data"]
                         elif force_ts:
@@ -1249,13 +1291,13 @@ def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None)
                             ["-sn", "-dn", "-c", "copy"],
                             ["-sn", "-dn", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k"],
                         ):
-                            if _try_mux(base_c + codec_flags + ["-movflags", "+faststart", "-f", "mp4", staging_file]):
+                            if _try_mux(base_c + codec_flags + faststart_flags + ["-f", "mp4", staging_file]):
                                 return True
                     except Exception:
                         pass
                     return False
 
-                if not mux_ok and ("apng" in mux_err.lower() or "could not find tag" in mux_err.lower()):
+                if not mux_ok:
                     mux_ok = _probe_and_mux_real_video(v_local, a_local, hls_flags=True, force_ts=False)
 
                 # Stage 2 fallback: direct binary concat when HLS playlist mux fails & track is unencrypted
@@ -1264,7 +1306,11 @@ def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None)
                     v_cat, v_fmp4 = _concat_track_segments(tmp_dir, "v")
                     a_cat, a_fmp4 = (_concat_track_segments(tmp_dir, "a") if a_local else (None, False))
                     if v_cat:
-                        cmd2 = [ffmpeg_bin, "-y", "-fflags", "+genpts+discardcorrupt", "-err_detect", "ignore_err"]
+                        cmd2 = [
+                            ffmpeg_bin, "-y",
+                            "-probesize", "50M", "-analyzeduration", "20M",
+                            "-fflags", "+genpts+discardcorrupt", "-err_detect", "ignore_err",
+                        ]
                         if not v_fmp4:
                             cmd2 += ["-f", "mpegts"]
                         cmd2 += ["-i", v_cat]
@@ -1274,13 +1320,46 @@ def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None)
                             cmd2 += ["-i", a_cat, "-map", "0:V:0", "-map", "1:a:0?"]
                         else:
                             cmd2 += ["-map", "0:V?", "-map", "0:a?"]
-                        cmd2_copy = cmd2 + ["-sn", "-dn", "-c", "copy", "-movflags", "+faststart", "-f", "mp4", staging_file]
+
+                        cmd2_copy = cmd2 + ["-sn", "-dn", "-c", "copy"] + faststart_flags + ["-f", "mp4", staging_file]
                         mux_ok = _try_mux(cmd2_copy)
                         if not mux_ok:
-                            cmd2_aac = cmd2 + ["-sn", "-dn", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4", staging_file]
+                            cmd2_aac = cmd2 + ["-sn", "-dn", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k"] + faststart_flags + ["-f", "mp4", staging_file]
                             mux_ok = _try_mux(cmd2_aac)
-                        if not mux_ok and ("apng" in mux_err.lower() or "could not find tag" in mux_err.lower()):
+                        if not mux_ok:
                             mux_ok = _probe_and_mux_real_video(v_cat, a_cat, hls_flags=False, force_ts=(not v_fmp4))
+
+                        # Stage 3 rescue net: try MKV container (supports codecs rejected by MP4)
+                        if not mux_ok:
+                            staging_mkv = os.path.join(output_dir, f"{stem}.downloading.mkv")
+                            cmd_mkv = [
+                                ffmpeg_bin, "-y",
+                                "-probesize", "50M", "-analyzeduration", "20M",
+                                "-fflags", "+genpts+discardcorrupt", "-err_detect", "ignore_err",
+                            ]
+                            if not v_fmp4:
+                                cmd_mkv += ["-f", "mpegts"]
+                            cmd_mkv += ["-i", v_cat]
+                            if a_cat:
+                                if not a_fmp4:
+                                    cmd_mkv += ["-f", "mpegts"]
+                                cmd_mkv += ["-i", a_cat]
+                            cmd_mkv += ["-sn", "-dn", "-c", "copy", "-f", "matroska", staging_mkv]
+                            if _try_mux(cmd_mkv, target_out=staging_mkv):
+                                out_file = os.path.join(output_dir, f"{stem}.mkv")
+                                staging_file = staging_mkv
+                                mux_ok = True
+                            else:
+                                _safe_remove(staging_mkv)
+
+                        # Last resort if video is valid raw TS/fMP4 so 5GB download is not lost
+                        if not mux_ok and not a_cat and os.path.isfile(v_cat) and os.path.getsize(v_cat) > 1024 * 1024:
+                            ok_raw, _ = verify_mp4_with_ffprobe(v_cat, ffmpeg_bin, 0)
+                            if ok_raw:
+                                raw_ext = ".mp4" if v_fmp4 else ".ts"
+                                out_file = os.path.join(output_dir, f"{stem}{raw_ext}")
+                                os.replace(v_cat, staging_file)
+                                mux_ok = True
             except Exception as exc:
                 if cancel_event and cancel_event.is_set():
                     raise
@@ -1291,7 +1370,13 @@ def run_download_job(job, progress_cb=None, cancel_event=None, pause_event=None)
 
         if not mux_ok:
             if tracks_downloaded:
-                raise RuntimeError(f"Tải đủ segment nhưng ghép MP4 lỗi: {mux_err or 'Không xác định'}")
+                try:
+                    free_gb = shutil.disk_usage(output_dir).free / (1024 ** 3)
+                    disk_note = f" | Trống: {free_gb:.1f}GB"
+                except Exception:
+                    disk_note = ""
+                magic_note = f" | seg0={seg0_magic}" if seg0_magic else ""
+                raise RuntimeError(f"Tải đủ segment nhưng ghép MP4 lỗi: {mux_err or 'Không xác định'}{disk_note}{magic_note}")
             wait_if_paused(pause_event, cancel_event)
             if progress_cb:
                 progress_cb(pct=5.0, downloaded_mb=0, speed_mb=0, detail="Đang kết nối FFmpeg trực tiếp...", status="FFmpeg Direct", eta_sec=None)
