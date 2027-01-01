@@ -10,13 +10,15 @@
   <header class="header">
     <div class="brand">
       <span class="brand-dot"></span>
-      <span class="brand-title">StreamSniffer Pro</span>
+      <span class="brand-title">StreamSniffer</span>
     </div>
     <div class="header-actions">
       <span id="hostStatus" class="status-pill status-checking" title="Trạng thái cầu nối Windows">
         Checking...
       </span>
-      <button id="clearBtn" class="icon-btn" title="Xóa danh sách tab này">🗑️</button>
+      <button id="openFolderBtn" class="icon-btn" title="Mở thư mục lưu file">📂</button>
+      <button id="downloadsTabBtn" class="icon-btn" title="Quản lý file đã tải (xem / xóa)">📁 Đã tải</button>
+      <button id="clearBtn" class="icon-btn" title="Xóa toàn bộ danh sách bắt được">🗑️</button>
     </div>
   </header>
 
@@ -26,6 +28,8 @@
       Hãy bấm Play video trên trang web rồi mở lại.
     </div>
   </main>
+
+  <main id="downloadsView" class="stream-list hidden"></main>
 
   <footer id="toast" class="toast hidden"></footer>
 

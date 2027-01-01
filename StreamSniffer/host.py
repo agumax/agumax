@@ -114,19 +114,25 @@ def handle_download(msg, cfg):
         return {"ok": False, "error": "URL trống"}
 
     iload_exe = find_iload_exe(cfg)
+    is_hls = stream_type in ("HLS", "M3U8") or ".m3u8" in url.lower()
 
-    # Mode "iload" OR direct HTTP stream when iLoad is available
-    if mode == "iload" or (mode == "auto" and stream_type == "HTTP" and iload_exe):
+    # Direct HTTP stream -> iLoad (with header-injecting local proxy in iload_bridge.py)
+    if not is_hls and (mode == "iload" or (mode == "auto" and iload_exe)):
         if not iload_exe:
             return {
                 "ok": False,
                 "error": f"Không tìm thấy file .exe trong {cfg.get('iload_dir')}",
             }
         bridge_script = os.path.join(BASE_DIR, "iload_bridge.py")
-        payload_b64 = json.dumps(
-            {"url": url, "filename": filename, "headers": headers}, ensure_ascii=False
-        )
-        spawn_detached([sys.executable, bridge_script, payload_b64])
+        job_file = os.path.join(BASE_DIR, f"job_iload_{os.getpid()}.json")
+        with open(job_file, "w", encoding="utf-8") as f:
+            json.dump(
+                {"url": url, "filename": filename, "headers": headers},
+                f,
+                ensure_ascii=False,
+                indent=2,
+            )
+        spawn_detached([sys.executable, bridge_script, job_file])
         saved_subs = _save_subtitles_sync(subtitles, filename, cfg, headers)
         sub_note = f" + {os.path.basename(saved_subs[0])}" if saved_subs else ""
         return {
@@ -153,10 +159,21 @@ def handle_download(msg, cfg):
 
     spawn_detached([sys.executable, hls_script, job_file])
     sub_note = " + phụ đề .srt" if subtitles else ""
+    if mode == "iload" and is_hls:
+        return {
+            "ok": True,
+            "message": f"iLoad chỉ tải file đơn (M3U8 sẽ ra 200KB) -> Đã tự chuyển sang HLS {cfg.get('threads', 24)} luồng{sub_note}!",
+        }
     return {
         "ok": True,
         "message": f"Đang tải M3U8 đa luồng ({cfg.get('threads', 24)} luồng){sub_note}...",
     }
+
+
+def _get_output_dir(cfg):
+    output_dir = os.path.expanduser(cfg.get("output_dir", "~/Downloads/StreamSniffer"))
+    os.makedirs(output_dir, exist_ok=True)
+    return os.path.abspath(output_dir)
 
 
 def main():
@@ -173,6 +190,7 @@ def main():
                     "ok": True,
                     "iload_found": bool(iload_exe),
                     "iload_path": iload_exe or "",
+                    "output_dir": _get_output_dir(cfg),
                 }
             )
         elif action == "download":
@@ -192,6 +210,47 @@ def main():
                 send_message({"ok": True, "message": f"Đã lưu {os.path.basename(saved[0])}!"})
             else:
                 send_message({"ok": False, "error": "Không tải được phụ đề"})
+        elif action == "open_folder":
+            out_dir = _get_output_dir(cfg)
+            try:
+                if sys.platform == "win32":
+                    os.startfile(out_dir)
+                else:
+                    subprocess.Popen(["xdg-open", out_dir])
+                send_message({"ok": True, "message": f"Đã mở: {out_dir}"})
+            except Exception as e:
+                send_message({"ok": False, "error": str(e)})
+        elif action == "list_downloads":
+            out_dir = _get_output_dir(cfg)
+            files = []
+            try:
+                for name in os.listdir(out_dir):
+                    full = os.path.join(out_dir, name)
+                    if os.path.isfile(full):
+                        st = os.stat(full)
+                        files.append(
+                            {
+                                "name": name,
+                                "size": st.st_size,
+                                "mtime": st.st_mtime,
+                            }
+                        )
+                files.sort(key=lambda x: x["mtime"], reverse=True)
+                send_message({"ok": True, "output_dir": out_dir, "files": files[:50]})
+            except Exception as e:
+                send_message({"ok": False, "error": str(e)})
+        elif action == "delete_file":
+            out_dir = _get_output_dir(cfg)
+            name = os.path.basename(msg.get("filename", ""))
+            target = os.path.abspath(os.path.join(out_dir, name))
+            if not name or not target.startswith(out_dir + os.sep) or not os.path.isfile(target):
+                send_message({"ok": False, "error": "Không tìm thấy file để xóa"})
+            else:
+                try:
+                    os.remove(target)
+                    send_message({"ok": True, "message": f"Đã xóa {name}"})
+                except Exception as e:
+                    send_message({"ok": False, "error": str(e)})
         else:
             send_message({"ok": False, "error": f"Unknown action: {action}"})
 

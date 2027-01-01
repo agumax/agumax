@@ -56,6 +56,8 @@ def parse_media_playlist(m3u8_text, base_url):
     init_url = None
     segments = []
     has_aes = False
+    pending_range = None
+    last_offset = 0
 
     for line in lines:
         if not line:
@@ -66,16 +68,43 @@ def parse_media_playlist(m3u8_text, base_url):
                 init_url = urllib.parse.urljoin(base_url, m.group(1))
         elif line.startswith("#EXT-X-KEY:") and "METHOD=NONE" not in line:
             has_aes = True
+        elif line.startswith("#EXT-X-BYTERANGE:"):
+            br = line.split(":", 1)[1].strip()
+            if "@" in br:
+                length_s, offset_s = br.split("@", 1)
+                length, offset = int(length_s), int(offset_s)
+            else:
+                length = int(br)
+                offset = last_offset
+            pending_range = f"bytes={offset}-{offset + length - 1}"
+            last_offset = offset + length
         elif not line.startswith("#"):
-            segments.append(urllib.parse.urljoin(base_url, line))
+            segments.append((urllib.parse.urljoin(base_url, line), pending_range))
+            pending_range = None
 
     return init_url, segments, has_aes
 
 
-def download_segment(idx, url, out_path, headers, retries=3):
+def _strip_fake_ts_header(data):
+    # Some movie sites prepend PNG/GIF/BMP bytes before MPEG-TS sync byte 0x47
+    if len(data) > 400 and data[0] != 0x47:
+        for i in range(1, min(512, len(data) - 189)):
+            if data[i] == 0x47 and data[i + 188] == 0x47:
+                return data[i:]
+    return data
+
+
+def download_segment(idx, seg_item, out_path, headers, is_fmp4=False, retries=3):
+    url, byte_range = seg_item
+    req_headers = dict(headers or {})
+    if byte_range:
+        req_headers["Range"] = byte_range
+
     for attempt in range(retries):
         try:
-            data = fetch_bytes(url, headers, timeout=25)
+            data = fetch_bytes(url, req_headers, timeout=25)
+            if not is_fmp4:
+                data = _strip_fake_ts_header(data)
             with open(out_path, "wb") as f:
                 f.write(data)
             return idx, len(data), None
@@ -202,8 +231,8 @@ def main():
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as pool:
                 futures = [
-                    pool.submit(download_segment, i, seg_url, ordered_paths[i], headers)
-                    for i, seg_url in enumerate(segments)
+                    pool.submit(download_segment, i, seg_item, ordered_paths[i], headers, bool(init_url))
+                    for i, seg_item in enumerate(segments)
                 ]
                 for fut in concurrent.futures.as_completed(futures):
                     idx, size, err = fut.result()

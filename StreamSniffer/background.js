@@ -487,5 +487,31 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.action === "REMOVE_STREAM") {
+    getTabStreams(msg.tabId).then(async (streams) => {
+      const next = streams.filter((s) => s.url !== msg.url);
+      await saveTabStreams(msg.tabId, next);
+      sendResponse({ ok: true, streams: next });
+    });
+    return true;
+  }
+
+  if (msg.action === "OPEN_FOLDER") {
+    sendNativeMessage({ action: "open_folder" }).then((res) => sendResponse(res));
+    return true;
+  }
+
+  if (msg.action === "LIST_DOWNLOADS") {
+    sendNativeMessage({ action: "list_downloads" }).then((res) => sendResponse(res));
+    return true;
+  }
+
+  if (msg.action === "DELETE_FILE") {
+    sendNativeMessage({ action: "delete_file", filename: msg.filename }).then((res) =>
+      sendResponse(res)
+    );
+    return true;
+  }
+
   return false;
 });
