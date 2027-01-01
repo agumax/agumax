@@ -1,0 +1,591 @@
+import json
+import os
+import queue
+import socket
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from download_engine import (
+    get_output_dir,
+    load_config,
+    run_download_job,
+    sanitize_filename,
+    save_config,
+)
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+PORT_FILE = os.path.join(BASE_DIR, "gui_port.txt")
+HISTORY_FILE = os.path.join(BASE_DIR, "history.json")
+DEFAULT_PORT = 47831
+
+
+class StreamSnifferGUI:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("StreamSniffer Downloader (24x HLS & HTTP)")
+        self.root.geometry("900x560")
+        self.root.minsize(760, 440)
+        self.root.configure(bg="#14181f")
+
+        self.cfg = load_config()
+        self.ui_queue = queue.Queue()
+        self.jobs = {}  # item_id -> dict
+        self.history = []
+
+        self._setup_styles()
+        self._build_ui()
+        self._load_history()
+        self._start_ipc_server()
+
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.after(100, self._poll_queue)
+
+        # Support passing a job file via argv at startup
+        if len(sys.argv) >= 2 and os.path.isfile(sys.argv[1]):
+            try:
+                with open(sys.argv[1], "r", encoding="utf-8") as f:
+                    job = json.load(f)
+                os.remove(sys.argv[1])
+                self.add_download_job(job)
+            except Exception:
+                pass
+
+    def _setup_styles(self):
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+
+        style.configure(
+            "Treeview",
+            background="#1b2029",
+            foreground="#e6edf3",
+            fieldbackground="#1b2029",
+            borderwidth=0,
+            rowheight=30,
+            font=("Segoe UI", 10),
+        )
+        style.configure(
+            "Treeview.Heading",
+            background="#232934",
+            foreground="#94a3b8",
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+        )
+        style.map(
+            "Treeview",
+            background=[("selected", "#0e7490")],
+            foreground=[("selected", "#ffffff")],
+        )
+
+    def _build_ui(self):
+        # Top: Paste URL bar (FDownload style)
+        top_frame = tk.Frame(self.root, bg="#1b2029", padx=12, pady=10)
+        top_frame.pack(fill=tk.X)
+
+        tk.Label(
+            top_frame,
+            text="Link URL (.m3u8 / .mp4):",
+            bg="#1b2029",
+            fg="#94a3b8",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        self.url_var = tk.StringVar()
+        self.url_entry = tk.Entry(
+            top_frame,
+            textvariable=self.url_var,
+            bg="#0f1318",
+            fg="#e6edf3",
+            insertbackground="#38bdf8",
+            relief=tk.FLAT,
+            font=("Segoe UI", 10),
+        )
+        self.url_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=5, padx=(0, 8))
+        self.url_entry.bind("<Return>", lambda _e: self._on_manual_add())
+
+        tk.Label(
+            top_frame,
+            text="Tên file:",
+            bg="#1b2029",
+            fg="#94a3b8",
+            font=("Segoe UI", 9),
+        ).pack(side=tk.LEFT, padx=(0, 5))
+
+        self.name_var = tk.StringVar()
+        self.name_entry = tk.Entry(
+            top_frame,
+            textvariable=self.name_var,
+            width=22,
+            bg="#0f1318",
+            fg="#e6edf3",
+            insertbackground="#38bdf8",
+            relief=tk.FLAT,
+            font=("Segoe UI", 10),
+        )
+        self.name_entry.pack(side=tk.LEFT, ipady=5, padx=(0, 8))
+
+        tk.Button(
+            top_frame,
+            text="⬇ Tải ngay",
+            command=self._on_manual_add,
+            bg="#06b6d4",
+            fg="#06202a",
+            activebackground="#22d3ee",
+            relief=tk.FLAT,
+            font=("Segoe UI", 9, "bold"),
+            padx=14,
+            pady=5,
+            cursor="hand2",
+        ).pack(side=tk.LEFT)
+
+        # Settings bar
+        cfg_frame = tk.Frame(self.root, bg="#14181f", padx=12, pady=8)
+        cfg_frame.pack(fill=tk.X)
+
+        self.path_var = tk.StringVar(value=f"Lưu tại: {get_output_dir(self.cfg)}")
+        tk.Label(
+            cfg_frame,
+            textvariable=self.path_var,
+            bg="#14181f",
+            fg="#cbd5e1",
+            font=("Segoe UI", 9),
+            anchor="w",
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        tk.Button(
+            cfg_frame,
+            text="📁 Đổi thư mục",
+            command=self._choose_folder,
+            bg="#262d38",
+            fg="#38bdf8",
+            relief=tk.FLAT,
+            font=("Segoe UI", 9, "bold"),
+            padx=10,
+            pady=3,
+            cursor="hand2",
+        ).pack(side=tk.LEFT, padx=(8, 6))
+
+        tk.Label(
+            cfg_frame,
+            text="Luồng:",
+            bg="#14181f",
+            fg="#94a3b8",
+            font=("Segoe UI", 9),
+        ).pack(side=tk.LEFT, padx=(6, 4))
+
+        self.threads_var = tk.StringVar(value=str(self.cfg.get("threads", 24)))
+        threads_cb = ttk.Combobox(
+            cfg_frame,
+            textvariable=self.threads_var,
+            values=["8", "16", "24", "32"],
+            width=4,
+            state="readonly",
+        )
+        threads_cb.pack(side=tk.LEFT, padx=(0, 10))
+        threads_cb.bind("<<ComboboxSelected>>", lambda _e: self._save_ui_settings())
+
+        self.auto_open_var = tk.BooleanVar(value=bool(self.cfg.get("auto_open", True)))
+        tk.Checkbutton(
+            cfg_frame,
+            text="Tự mở khi xong",
+            variable=self.auto_open_var,
+            command=self._save_ui_settings,
+            bg="#14181f",
+            fg="#cbd5e1",
+            selectcolor="#0f1318",
+            activebackground="#14181f",
+            activeforeground="#ffffff",
+            font=("Segoe UI", 9),
+        ).pack(side=tk.LEFT)
+
+        # Download table
+        table_frame = tk.Frame(self.root, bg="#14181f", padx=12)
+        table_frame.pack(fill=tk.BOTH, expand=True)
+
+        cols = ("name", "status", "progress", "speed", "detail")
+        self.tree = ttk.Treeview(table_frame, columns=cols, show="headings", selectmode="browse")
+        self.tree.heading("name", text="Tên file")
+        self.tree.heading("status", text="Trạng thái")
+        self.tree.heading("progress", text="Tiến độ")
+        self.tree.heading("speed", text="Tốc độ")
+        self.tree.heading("detail", text="Dung lượng / Chi tiết")
+
+        self.tree.column("name", width=310, anchor="w")
+        self.tree.column("status", width=115, anchor="center")
+        self.tree.column("progress", width=80, anchor="center")
+        self.tree.column("speed", width=95, anchor="center")
+        self.tree.column("detail", width=240, anchor="w")
+
+        vsb = ttk.Scrollbar(table_frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        vsb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.tree.bind("<Double-1>", lambda _e: self._open_selected_file())
+
+        # Bottom action buttons
+        bot_frame = tk.Frame(self.root, bg="#1b2029", padx=12, pady=10)
+        bot_frame.pack(fill=tk.X)
+
+        btn_specs = [
+            ("▶ Mở phim", self._open_selected_file, "#10b981", "#03261b"),
+            ("📂 Mở thư mục", self._open_selected_folder, "#262d38", "#e2e8f0"),
+            ("⏹ Hủy tải", self._cancel_selected, "#f59e0b", "#2a1602"),
+            ("🗑️ Xóa file", self._delete_selected, "#ef4444", "#ffffff"),
+            ("🧹 Dọn danh sách", self._clear_finished, "#262d38", "#94a3b8"),
+        ]
+        for text, cmd, bg, fg in btn_specs:
+            tk.Button(
+                bot_frame,
+                text=text,
+                command=cmd,
+                bg=bg,
+                fg=fg,
+                relief=tk.FLAT,
+                font=("Segoe UI", 9, "bold"),
+                padx=11,
+                pady=5,
+                cursor="hand2",
+            ).pack(side=tk.LEFT, padx=(0, 8))
+
+        self.footer_var = tk.StringVar(value="Sẵn sàng nhận link từ Chrome / Cốc Cốc hoặc dán trực tiếp ở trên.")
+        tk.Label(
+            bot_frame,
+            textvariable=self.footer_var,
+            bg="#1b2029",
+            fg="#94a3b8",
+            font=("Segoe UI", 9),
+            anchor="e",
+        ).pack(side=tk.RIGHT, fill=tk.X, expand=True)
+
+    def _save_ui_settings(self):
+        self.cfg["auto_open"] = bool(self.auto_open_var.get())
+        try:
+            self.cfg["threads"] = int(self.threads_var.get())
+        except ValueError:
+            self.cfg["threads"] = 24
+        save_config(self.cfg)
+
+    def _choose_folder(self):
+        cur = get_output_dir(self.cfg)
+        chosen = filedialog.askdirectory(initialdir=cur, title="Chọn thư mục lưu phim")
+        if chosen:
+            self.cfg["output_dir"] = os.path.abspath(chosen)
+            save_config(self.cfg)
+            self.path_var.set(f"Lưu tại: {self.cfg['output_dir']}")
+            self.footer_var.set(f"Đã đổi thư mục lưu: {self.cfg['output_dir']}")
+
+    def _on_manual_add(self):
+        url = self.url_var.get().strip()
+        if not url:
+            messagebox.showwarning("Thiếu URL", "Hãy dán link .m3u8 hoặc .mp4 vào ô URL.")
+            return
+        name = self.name_var.get().strip() or f"video_{int(time.time())}"
+        stream_type = "HLS" if ".m3u8" in url.lower() else "HTTP"
+        self.url_var.set("")
+        self.name_var.set("")
+        self.add_download_job(
+            {
+                "url": url,
+                "filename": name,
+                "streamType": stream_type,
+                "headers": {},
+                "subtitles": [],
+            }
+        )
+
+    def add_download_job(self, job):
+        filename = sanitize_filename(job.get("filename", "video"))
+        item_id = f"job_{int(time.time() * 1000)}_{len(self.jobs)}"
+        cancel_event = threading.Event()
+        sub_tag = " (+sub)" if job.get("subtitles") else ""
+
+        self.tree.insert(
+            "",
+            0,
+            iid=item_id,
+            values=(f"{filename}.mp4{sub_tag}", "Đang chờ...", "0.0%", "-", "Đang khởi tạo"),
+        )
+        self.tree.selection_set(item_id)
+
+        rec = {
+            "id": item_id,
+            "job": job,
+            "filename": filename,
+            "out_file": os.path.join(get_output_dir(self.cfg), f"{filename}.mp4"),
+            "status": "running",
+            "cancel_event": cancel_event,
+        }
+        self.jobs[item_id] = rec
+        self.footer_var.set(f"Đang tải: {filename}.mp4")
+
+        t = threading.Thread(target=self._worker, args=(item_id,), daemon=True)
+        t.start()
+
+    def _worker(self, item_id):
+        rec = self.jobs[item_id]
+        job = dict(rec["job"])
+        job["threads"] = int(self.cfg.get("threads", 24))
+        cancel_event = rec["cancel_event"]
+
+        last_push = [0.0]
+
+        def on_progress(pct, downloaded_mb, speed_mb, detail, status):
+            now = time.time()
+            if pct < 99.0 and (now - last_push[0]) < 0.25:
+                return
+            last_push[0] = now
+            self.ui_queue.put(
+                (
+                    "progress",
+                    item_id,
+                    status,
+                    f"{pct:5.1f}%",
+                    f"{speed_mb:4.1f} MB/s" if speed_mb > 0 else "-",
+                    detail,
+                )
+            )
+
+        try:
+            out_file, saved_subs = run_download_job(
+                job, progress_cb=on_progress, cancel_event=cancel_event
+            )
+            size_mb = os.path.getsize(out_file) / (1024 * 1024) if os.path.exists(out_file) else 0
+            sub_info = f" + {len(saved_subs)} sub" if saved_subs else ""
+            self.ui_queue.put(
+                ("done", item_id, out_file, f"{size_mb:.1f} MB{sub_info}")
+            )
+        except Exception as e:
+            self.ui_queue.put(("error", item_id, str(e)))
+
+    def _poll_queue(self):
+        try:
+            while True:
+                msg = self.ui_queue.get_nowait()
+                kind = msg[0]
+                if kind == "add_job":
+                    self.add_download_job(msg[1])
+                    self._bring_to_front()
+                elif kind == "focus":
+                    self._bring_to_front()
+                elif kind == "progress":
+                    _, item_id, status, pct_s, speed_s, detail = msg
+                    if self.tree.exists(item_id):
+                        vals = list(self.tree.item(item_id, "values"))
+                        vals[1], vals[2], vals[3], vals[4] = status, pct_s, speed_s, detail
+                        self.tree.item(item_id, values=vals)
+                elif kind == "done":
+                    _, item_id, out_file, detail = msg
+                    rec = self.jobs.get(item_id)
+                    if rec:
+                        rec["status"] = "done"
+                        rec["out_file"] = out_file
+                    if self.tree.exists(item_id):
+                        vals = list(self.tree.item(item_id, "values"))
+                        vals[1], vals[2], vals[3], vals[4] = "Hoàn tất", "100%", "-", detail
+                        self.tree.item(item_id, values=vals)
+                    self.footer_var.set(f"Hoàn tất: {os.path.basename(out_file)}")
+                    self._save_history()
+                    if self.auto_open_var.get() and os.path.isfile(out_file):
+                        self._open_path(out_file)
+                elif kind == "error":
+                    _, item_id, err = msg
+                    rec = self.jobs.get(item_id)
+                    if rec:
+                        rec["status"] = "error"
+                    if self.tree.exists(item_id):
+                        vals = list(self.tree.item(item_id, "values"))
+                        vals[1], vals[3], vals[4] = "Lỗi", "-", err[:70]
+                        self.tree.item(item_id, values=vals)
+                    self.footer_var.set(f"Lỗi: {err[:80]}")
+                    self._save_history()
+        except queue.Empty:
+            pass
+        self.root.after(100, self._poll_queue)
+
+    def _bring_to_front(self):
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.attributes("-topmost", True)
+            self.root.after(200, lambda: self.root.attributes("-topmost", False))
+        except Exception:
+            pass
+
+    def _get_selected_rec(self):
+        sel = self.tree.selection()
+        if not sel:
+            return None, None
+        iid = sel[0]
+        return iid, self.jobs.get(iid)
+
+    def _open_path(self, path):
+        try:
+            if sys.platform == "win32":
+                os.startfile(path)
+            else:
+                subprocess.Popen(["xdg-open", path])
+        except Exception as e:
+            messagebox.showerror("Không mở được", str(e))
+
+    def _open_selected_file(self):
+        _, rec = self._get_selected_rec()
+        if not rec:
+            return
+        path = rec.get("out_file")
+        if path and os.path.isfile(path):
+            self._open_path(path)
+        else:
+            messagebox.showinfo("Chưa sẵn sàng", "File chưa tải xong hoặc đã bị xóa.")
+
+    def _open_selected_folder(self):
+        _, rec = self._get_selected_rec()
+        path = rec.get("out_file") if rec else None
+        if sys.platform == "win32" and path and os.path.isfile(path):
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+        else:
+            self._open_path(get_output_dir(self.cfg))
+
+    def _cancel_selected(self):
+        _, rec = self._get_selected_rec()
+        if rec and rec.get("status") == "running":
+            rec["cancel_event"].set()
+            self.footer_var.set("Đang dừng tải...")
+
+    def _delete_selected(self):
+        iid, rec = self._get_selected_rec()
+        if not iid:
+            return
+        if rec and rec.get("status") == "running":
+            rec["cancel_event"].set()
+        path = rec.get("out_file") if rec else None
+        if path and os.path.isfile(path):
+            if messagebox.askyesno("Xóa file", f"Xóa file khỏi ổ đĩa?\n{path}"):
+                try:
+                    os.remove(path)
+                except Exception as e:
+                    messagebox.showerror("Lỗi xóa", str(e))
+                    return
+        if self.tree.exists(iid):
+            self.tree.delete(iid)
+        self.jobs.pop(iid, None)
+        self._save_history()
+
+    def _clear_finished(self):
+        for iid in list(self.tree.get_children()):
+            rec = self.jobs.get(iid)
+            if not rec or rec.get("status") != "running":
+                self.tree.delete(iid)
+                self.jobs.pop(iid, None)
+        self._save_history()
+
+    def _load_history(self):
+        if not os.path.isfile(HISTORY_FILE):
+            return
+        try:
+            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+                items = json.load(f)
+            for idx, it in enumerate(items[:25]):
+                out_file = it.get("out_file", "")
+                if not out_file or not os.path.isfile(out_file):
+                    continue
+                iid = f"hist_{idx}_{int(time.time())}"
+                size_mb = os.path.getsize(out_file) / (1024 * 1024)
+                self.tree.insert(
+                    "",
+                    tk.END,
+                    iid=iid,
+                    values=(os.path.basename(out_file), "Hoàn tất", "100%", "-", f"{size_mb:.1f} MB"),
+                )
+                self.jobs[iid] = {
+                    "id": iid,
+                    "job": {},
+                    "filename": os.path.splitext(os.path.basename(out_file))[0],
+                    "out_file": out_file,
+                    "status": "done",
+                    "cancel_event": threading.Event(),
+                }
+        except Exception:
+            pass
+
+    def _save_history(self):
+        items = []
+        for iid in self.tree.get_children():
+            rec = self.jobs.get(iid)
+            if rec and rec.get("status") == "done" and os.path.isfile(rec.get("out_file", "")):
+                items.append({"out_file": rec["out_file"]})
+        try:
+            with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+                json.dump(items[:25], f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def _start_ipc_server(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            srv.bind(("127.0.0.1", DEFAULT_PORT))
+        except OSError:
+            srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(8)
+
+        with open(PORT_FILE, "w", encoding="utf-8") as f:
+            f.write(str(port))
+
+        def accept_loop():
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                    with conn:
+                        data = b""
+                        while True:
+                            chunk = conn.recv(65536)
+                            if not chunk:
+                                break
+                            data += chunk
+                            if b"\n" in data:
+                                break
+                        msg = json.loads(data.decode("utf-8").strip())
+                        act = msg.get("action")
+                        if act == "add_job":
+                            self.ui_queue.put(("add_job", msg.get("job") or {}))
+                            conn.sendall(b'{"ok":true}\n')
+                        elif act == "focus":
+                            self.ui_queue.put(("focus",))
+                            conn.sendall(b'{"ok":true}\n')
+                        else:
+                            conn.sendall(b'{"ok":true}\n')
+                except Exception:
+                    pass
+
+        threading.Thread(target=accept_loop, daemon=True).start()
+
+    def _on_close(self):
+        running = any(r.get("status") == "running" for r in self.jobs.values())
+        if running and not messagebox.askyesno(
+            "Đang tải", "Vẫn còn file đang tải. Bạn có chắc muốn đóng?"
+        ):
+            return
+        try:
+            if os.path.exists(PORT_FILE):
+                os.remove(PORT_FILE)
+        except Exception:
+            pass
+        self.root.destroy()
+
+
+def main():
+    root = tk.Tk()
+    StreamSnifferGUI(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

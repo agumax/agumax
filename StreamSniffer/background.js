@@ -613,6 +613,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.action === "OPEN_GUI") {
+    sendNativeMessage({ action: "open_gui" }).then((res) => sendResponse(res));
+    return true;
+  }
+
   if (msg.action === "OPEN_FOLDER") {
     sendNativeMessage({ action: "open_folder" }).then((res) => sendResponse(res));
     return true;

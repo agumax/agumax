@@ -1,6 +1,7 @@
 const streamListEl = document.getElementById("streamList");
 const downloadsViewEl = document.getElementById("downloadsView");
 const hostStatusEl = document.getElementById("hostStatus");
+const openGuiBtn = document.getElementById("openGuiBtn");
 const openFolderBtn = document.getElementById("openFolderBtn");
 const downloadsTabBtn = document.getElementById("downloadsTabBtn");
 const clearBtn = document.getElementById("clearBtn");
@@ -465,6 +466,15 @@ autoOpenChk.addEventListener("change", async () => {
   });
   if (res && res.ok) {
     showToast(autoOpenChk.checked ? "Sẽ tự mở video khi tải xong" : "Đã tắt tự mở video");
+  }
+});
+
+openGuiBtn.addEventListener("click", async () => {
+  const res = await chrome.runtime.sendMessage({ action: "OPEN_GUI" });
+  if (res && res.ok) {
+    showToast(res.message || "Đã mở App Download!");
+  } else {
+    showToast((res && res.error) || "Không mở được App (hãy chạy 1_Click_Setup.bat)", true);
   }
 });
 

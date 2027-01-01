@@ -1,0 +1,676 @@
+import concurrent.futures
+import gzip
+import http.cookiejar
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+import zlib
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+
+_COOKIE_JAR = http.cookiejar.CookieJar()
+_OPENER = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(_COOKIE_JAR))
+
+DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def load_config():
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+            cfg.setdefault("auto_open", True)
+            cfg.setdefault("threads", 24)
+            return cfg
+    except Exception:
+        return {
+            "iload_dir": r"C:\Program Files\iLoad",
+            "iload_exe": "",
+            "iload_args_template": ["{url}"],
+            "output_dir": "~/Downloads/StreamSniffer",
+            "auto_open": True,
+            "threads": 24,
+            "ffmpeg_path": "ffmpeg",
+            "n_m3u8dl_re_path": "N_m3u8DL-RE",
+        }
+
+
+def save_config(cfg):
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+
+
+def get_output_dir(cfg=None):
+    if cfg is None:
+        cfg = load_config()
+    out = os.path.abspath(os.path.expanduser(cfg.get("output_dir", "~/Downloads/StreamSniffer")))
+    os.makedirs(out, exist_ok=True)
+    return out
+
+
+def sanitize_filename(name):
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", name or "video")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:120] or "video"
+
+
+def format_duration(seconds):
+    if not seconds or seconds <= 0:
+        return "00:00"
+    total = int(round(seconds))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+
+
+def fetch_bytes(url, headers=None, timeout=25):
+    req_headers = dict(headers or {})
+    req_headers.setdefault("Accept-Encoding", "gzip, deflate")
+    req_headers.setdefault("User-Agent", DEFAULT_UA)
+    req = urllib.request.Request(url, headers=req_headers)
+    with _OPENER.open(req, timeout=timeout) as resp:
+        data = resp.read()
+        enc = (resp.headers.get("Content-Encoding") or "").lower()
+        if "gzip" in enc:
+            data = gzip.decompress(data)
+        elif "deflate" in enc:
+            try:
+                data = zlib.decompress(data)
+            except zlib.error:
+                data = zlib.decompress(data, -zlib.MAX_WBITS)
+        return data
+
+
+def fetch_text(url, headers=None, timeout=25):
+    return fetch_bytes(url, headers, timeout).decode("utf-8", errors="replace")
+
+
+def pick_best_variant_and_audio(m3u8_text, base_url):
+    lines = [l.strip() for l in m3u8_text.splitlines()]
+    audio_by_group = {}
+    for line in lines:
+        if line.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in line:
+            uri_m = re.search(r'URI="([^"]+)"', line, re.I)
+            grp_m = re.search(r'GROUP-ID="([^"]+)"', line, re.I)
+            if uri_m and grp_m:
+                gid = grp_m.group(1)
+                abs_u = urllib.parse.urljoin(base_url, uri_m.group(1))
+                if gid not in audio_by_group or "DEFAULT=YES" in line.upper():
+                    audio_by_group[gid] = abs_u
+
+    variants = []
+    for i, line in enumerate(lines):
+        if line.startswith("#EXT-X-STREAM-INF:"):
+            bw_m = re.search(r"BANDWIDTH=(\d+)", line, re.I)
+            res_m = re.search(r"RESOLUTION=(\d+)x(\d+)", line, re.I)
+            aud_m = re.search(r'AUDIO="([^"]+)"', line, re.I)
+            height = int(res_m.group(2)) if res_m else 0
+            bw = int(bw_m.group(1)) if bw_m else 0
+            aud_url = audio_by_group.get(aud_m.group(1), "") if aud_m else ""
+            for j in range(i + 1, len(lines)):
+                if lines[j] and not lines[j].startswith("#"):
+                    variants.append(
+                        (height, bw, urllib.parse.urljoin(base_url, lines[j]), aud_url)
+                    )
+                    break
+
+    if not variants:
+        return base_url, ""
+    variants.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return variants[0][2], variants[0][3]
+
+
+def _strip_fake_ts_header(data):
+    if len(data) > 400 and data[0] != 0x47:
+        limit = min(16384, len(data) - 377)
+        for i in range(1, limit):
+            if data[i] == 0x47 and data[i + 188] == 0x47 and data[i + 376] == 0x47:
+                return data[i:]
+    return data
+
+
+def _looks_like_html_error(data):
+    head = data[:256].lstrip().lower()
+    return (
+        head.startswith(b"<!doctype")
+        or head.startswith(b"<html")
+        or head.startswith(b"<?xml")
+        or (head.startswith(b"{") and b'"error"' in head)
+    )
+
+
+def parse_media_playlist(m3u8_text, base_url):
+    lines = [l.strip() for l in m3u8_text.splitlines()]
+    items = []
+    total_duration = 0.0
+    pending_range = None
+    last_offset = 0
+    pending_extinf = None
+    keys = []
+    maps = []
+    has_sample_aes = False
+    is_fmp4 = False
+
+    for line in lines:
+        if not line:
+            continue
+        if line.startswith("#EXT-X-MAP:"):
+            is_fmp4 = True
+            m = re.search(r'URI="([^"]+)"', line)
+            if m:
+                map_url = urllib.parse.urljoin(base_url, m.group(1))
+                map_idx = len(maps)
+                maps.append(map_url)
+                items.append(("map", map_idx, line))
+        elif line.startswith("#EXT-X-KEY:"):
+            if "SAMPLE-AES" in line.upper():
+                has_sample_aes = True
+            m = re.search(r'URI="([^"]+)"', line)
+            if m and "METHOD=NONE" not in line.upper():
+                key_url = urllib.parse.urljoin(base_url, m.group(1))
+                key_idx = len(keys)
+                keys.append(key_url)
+                items.append(("key", key_idx, line))
+            else:
+                items.append(("tag", None, line))
+        elif line.startswith("#EXT-X-BYTERANGE:"):
+            br = line.split(":", 1)[1].strip()
+            if "@" in br:
+                length_s, offset_s = br.split("@", 1)
+                length, offset = int(length_s), int(offset_s)
+            else:
+                length = int(br)
+                offset = last_offset
+            pending_range = f"bytes={offset}-{offset + length - 1}"
+            last_offset = offset + length
+        elif line.startswith("#EXTINF:"):
+            try:
+                dur = float(line.split(":", 1)[1].split(",")[0])
+                total_duration += dur
+            except ValueError:
+                pass
+            pending_extinf = line
+        elif line.startswith("#EXT-X-DISCONTINUITY"):
+            items.append(("tag", None, line))
+        elif not line.startswith("#"):
+            seg_url = urllib.parse.urljoin(base_url, line)
+            items.append(("seg", (seg_url, pending_range, pending_extinf)))
+            pending_range = None
+            pending_extinf = None
+
+    seg_count = sum(1 for it in items if it[0] == "seg")
+    return {
+        "items": items,
+        "maps": maps,
+        "keys": keys,
+        "seg_count": seg_count,
+        "total_duration": total_duration,
+        "is_fmp4": is_fmp4,
+        "has_sample_aes": has_sample_aes,
+    }
+
+
+def _download_segment(idx, seg_url, byte_range, out_path, headers, strip_ts, encrypted, cancel_event, retries=4):
+    req_headers = dict(headers or {})
+    if byte_range:
+        req_headers["Range"] = byte_range
+
+    for attempt in range(retries):
+        if cancel_event and cancel_event.is_set():
+            return idx, 0, "Cancelled"
+        try:
+            data = fetch_bytes(seg_url, req_headers, timeout=25)
+            if not encrypted and _looks_like_html_error(data):
+                raise RuntimeError("Server returned HTML/JSON error")
+            if strip_ts and not encrypted:
+                data = _strip_fake_ts_header(data)
+            with open(out_path, "wb") as f:
+                f.write(data)
+            return idx, len(data), None
+        except Exception as e:
+            if attempt == retries - 1:
+                return idx, 0, str(e)
+            time.sleep(0.5 * (attempt + 1))
+
+
+def verify_mp4_with_ffprobe(out_file, ffmpeg_bin, expected_duration):
+    if not os.path.isfile(out_file) or os.path.getsize(out_file) < 64 * 1024:
+        return False, "File quá nhỏ hoặc không tồn tại"
+
+    ffprobe_bin = re.sub(r"ffmpeg(\.exe)?$", r"ffprobe\1", ffmpeg_bin, flags=re.I)
+    if not shutil.which(ffprobe_bin):
+        ffprobe_bin = "ffprobe"
+    if not shutil.which(ffprobe_bin):
+        return True, "OK"
+
+    try:
+        res = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration:stream=codec_type",
+                "-of",
+                "json",
+                out_file,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if res.returncode != 0:
+            return False, f"ffprobe lỗi: {res.stderr.strip()}"
+        info = json.loads(res.stdout or "{}")
+        streams = info.get("streams") or []
+        if not any(s.get("codec_type") == "video" for s in streams):
+            return False, "Không tìm thấy luồng video"
+        actual_dur = float((info.get("format") or {}).get("duration") or 0)
+        if expected_duration > 60 and actual_dur > 0 and actual_dur < expected_duration * 0.75:
+            return False, f"Thiếu thời lượng ({format_duration(actual_dur)} / {format_duration(expected_duration)})"
+        return True, f"OK ({format_duration(actual_dur)})"
+    except Exception:
+        return True, "OK"
+
+
+def _run_ffmpeg_direct(url, audio_url, headers, out_file, ffmpeg_bin):
+    header_str = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items())
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-reconnect",
+        "1",
+        "-reconnect_streamed",
+        "1",
+        "-reconnect_delay_max",
+        "5",
+    ]
+    if header_str:
+        cmd += ["-headers", header_str]
+    cmd += ["-i", url]
+    if audio_url:
+        if header_str:
+            cmd += ["-headers", header_str]
+        cmd += ["-i", audio_url, "-map", "0:v:0", "-map", "1:a:0?"]
+    cmd += ["-c", "copy", "-fflags", "+genpts", "-movflags", "+faststart", out_file]
+    subprocess.run(cmd, check=True)
+
+
+def _download_track(label, m3u8_text, base_url, headers, work_dir, prefix, threads, progress_cb, cancel_event):
+    parsed = parse_media_playlist(m3u8_text, base_url)
+    total = parsed["seg_count"]
+    if total == 0:
+        raise RuntimeError(f"[{label}] Playlist không có segment nào")
+    if parsed["has_sample_aes"]:
+        raise RuntimeError(f"[{label}] SAMPLE-AES -> FFmpeg trực tiếp")
+
+    local_maps = {}
+    for i, m_url in enumerate(parsed["maps"]):
+        m_name = f"{prefix}_init_{i}.mp4"
+        with open(os.path.join(work_dir, m_name), "wb") as f:
+            f.write(fetch_bytes(m_url, headers, timeout=25))
+        local_maps[i] = m_name
+
+    local_keys = {}
+    for i, k_url in enumerate(parsed["keys"]):
+        k_name = f"{prefix}_key_{i}.bin"
+        with open(os.path.join(work_dir, k_name), "wb") as f:
+            f.write(fetch_bytes(k_url, headers, timeout=25))
+        local_keys[i] = k_name
+
+    encrypted = len(local_keys) > 0
+    strip_ts = not parsed["is_fmp4"]
+    ext = "m4s" if parsed["is_fmp4"] else "ts"
+
+    seg_jobs = []
+    seg_names = {}
+    seg_idx = 0
+    for it in parsed["items"]:
+        if it[0] == "seg":
+            seg_url, byte_range, _ = it[1]
+            fname = f"{prefix}_seg_{seg_idx:06d}.{ext}"
+            seg_names[seg_idx] = fname
+            seg_jobs.append((seg_idx, seg_url, byte_range, os.path.join(work_dir, fname)))
+            seg_idx += 1
+
+    start_t = time.time()
+    downloaded_bytes = 0
+    done_count = 0
+    errors = 0
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as pool:
+        futures = [
+            pool.submit(
+                _download_segment,
+                idx,
+                s_url,
+                b_range,
+                out_p,
+                headers,
+                strip_ts,
+                encrypted,
+                cancel_event,
+            )
+            for idx, s_url, b_range, out_p in seg_jobs
+        ]
+        for fut in concurrent.futures.as_completed(futures):
+            if cancel_event and cancel_event.is_set():
+                raise RuntimeError("Đã hủy tải")
+            idx, size, err = fut.result()
+            done_count += 1
+            downloaded_bytes += size
+            if err:
+                errors += 1
+            elapsed = max(time.time() - start_t, 0.1)
+            speed_mb = (downloaded_bytes / (1024 * 1024)) / elapsed
+            pct = (done_count / total) * 100.0
+            total_mb = downloaded_bytes / (1024 * 1024)
+            if progress_cb:
+                progress_cb(
+                    pct=pct,
+                    downloaded_mb=total_mb,
+                    speed_mb=speed_mb,
+                    detail=f"{done_count}/{total} đoạn ({total_mb:.1f} MB)",
+                    status="Đang tải HLS",
+                )
+
+    if errors > max(3, int(total * 0.05)):
+        raise RuntimeError(f"Lỗi {errors}/{total} đoạn")
+
+    local_m3u8_name = f"{prefix}_local.m3u8"
+    local_m3u8_path = os.path.join(work_dir, local_m3u8_name)
+    cur_seg = 0
+    with open(local_m3u8_path, "w", encoding="utf-8") as f:
+        f.write("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:60\n")
+        for it in parsed["items"]:
+            kind = it[0]
+            if kind == "map":
+                f.write(f'#EXT-X-MAP:URI="{local_maps[it[1]]}"\n')
+            elif kind == "key":
+                new_line = re.sub(r'URI="[^"]+"', f'URI="{local_keys[it[1]]}"', it[2])
+                f.write(new_line + "\n")
+            elif kind == "tag":
+                f.write(it[2] + "\n")
+            elif kind == "seg":
+                _, _, extinf = it[1]
+                fname = seg_names[cur_seg]
+                fpath = os.path.join(work_dir, fname)
+                cur_seg += 1
+                if os.path.exists(fpath) and os.path.getsize(fpath) > 0:
+                    f.write((extinf or "#EXTINF:10.0,") + "\n")
+                    f.write(fname + "\n")
+        f.write("#EXT-X-ENDLIST\n")
+
+    return local_m3u8_name, parsed["total_duration"], downloaded_bytes
+
+
+def _download_http_multithread(url, headers, out_file, threads, progress_cb, cancel_event):
+    req_headers = dict(headers or {})
+    req_headers.setdefault("User-Agent", DEFAULT_UA)
+
+    # Probe file size & Range support
+    total_size = 0
+    supports_range = False
+    try:
+        head_req = urllib.request.Request(url, headers=req_headers, method="HEAD")
+        with _OPENER.open(head_req, timeout=20) as resp:
+            total_size = int(resp.headers.get("Content-Length") or 0)
+            supports_range = "bytes" in (resp.headers.get("Accept-Ranges") or "").lower()
+    except Exception:
+        pass
+
+    if not supports_range or total_size < 2 * 1024 * 1024:
+        # Single-stream download with progress
+        req = urllib.request.Request(url, headers=req_headers)
+        downloaded = 0
+        start_t = time.time()
+        with _OPENER.open(req, timeout=30) as resp, open(out_file, "wb") as f:
+            total_size = total_size or int(resp.headers.get("Content-Length") or 0)
+            while True:
+                if cancel_event and cancel_event.is_set():
+                    raise RuntimeError("Đã hủy tải")
+                chunk = resp.read(131072)
+                if not chunk:
+                    break
+                f.write(chunk)
+                downloaded += len(chunk)
+                elapsed = max(time.time() - start_t, 0.1)
+                speed_mb = (downloaded / (1024 * 1024)) / elapsed
+                pct = (downloaded / total_size * 100.0) if total_size > 0 else 0.0
+                if progress_cb:
+                    progress_cb(
+                        pct=pct,
+                        downloaded_mb=downloaded / (1024 * 1024),
+                        speed_mb=speed_mb,
+                        detail=f"{downloaded / (1024 * 1024):.1f} MB",
+                        status="Đang tải HTTP",
+                    )
+        return out_file
+
+    # Multi-part HTTP Range download (FDownload / IDM style)
+    num_parts = min(max(threads, 4), 16)
+    part_size = total_size // num_parts
+    ranges = []
+    for i in range(num_parts):
+        s = i * part_size
+        e = (total_size - 1) if i == num_parts - 1 else (s + part_size - 1)
+        ranges.append((i, s, e))
+
+    tmp_dir = tempfile.mkdtemp(prefix="ss_http_")
+    lock = threading.Lock()
+    stats = {"bytes": 0, "start": time.time()}
+
+    def fetch_part(idx, start_b, end_b):
+        part_path = os.path.join(tmp_dir, f"part_{idx:03d}.bin")
+        h = dict(req_headers)
+        h["Range"] = f"bytes={start_b}-{end_b}"
+        for attempt in range(4):
+            if cancel_event and cancel_event.is_set():
+                raise RuntimeError("Đã hủy tải")
+            try:
+                req = urllib.request.Request(url, headers=h)
+                with _OPENER.open(req, timeout=30) as resp, open(part_path, "wb") as pf:
+                    while True:
+                        if cancel_event and cancel_event.is_set():
+                            raise RuntimeError("Đã hủy tải")
+                        chunk = resp.read(131072)
+                        if not chunk:
+                            break
+                        pf.write(chunk)
+                        with lock:
+                            stats["bytes"] += len(chunk)
+                            dl = stats["bytes"]
+                            elapsed = max(time.time() - stats["start"], 0.1)
+                        if progress_cb:
+                            progress_cb(
+                                pct=(dl / total_size) * 100.0,
+                                downloaded_mb=dl / (1024 * 1024),
+                                speed_mb=(dl / (1024 * 1024)) / elapsed,
+                                detail=f"{dl / (1024 * 1024):.1f} / {total_size / (1024 * 1024):.1f} MB ({num_parts} luồng)",
+                                status="Đang tải HTTP",
+                            )
+                return part_path
+            except Exception:
+                if attempt == 3:
+                    raise
+                time.sleep(0.5 * (attempt + 1))
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=num_parts) as pool:
+            part_paths = list(pool.map(lambda r: fetch_part(*r), ranges))
+        if progress_cb:
+            progress_cb(pct=99.0, downloaded_mb=total_size / (1024 * 1024), speed_mb=0, detail="Đang ghép file...", status="Đang ghép")
+        with open(out_file, "wb") as out_f:
+            for p in part_paths:
+                with open(p, "rb") as pf:
+                    shutil.copyfileobj(pf, out_f)
+        return out_file
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def run_download_job(job, progress_cb=None, cancel_event=None):
+    cfg = load_config()
+    threads = int(job.get("threads") or cfg.get("threads", 24))
+    ffmpeg_bin = cfg.get("ffmpeg_path", "ffmpeg")
+    n_m3u8dl = cfg.get("n_m3u8dl_re_path", "N_m3u8DL-RE")
+    output_dir = get_output_dir(cfg)
+
+    url = job["url"]
+    audio_url = job.get("audioUrl", "")
+    stream_type = (job.get("streamType") or "HLS").upper()
+    filename = sanitize_filename(job.get("filename", "video"))
+    headers = job.get("headers") or {}
+    subtitles = job.get("subtitles") or []
+
+    # Determine extension for HTTP vs HLS
+    is_hls = stream_type in ("HLS", "M3U8") or ".m3u8" in url.lower()
+    out_file = os.path.join(output_dir, f"{filename}.mp4")
+
+    # Download subtitles first as <filename>.srt
+    saved_subs = []
+    if subtitles:
+        from subtitle_helper import download_subtitle_as_srt
+        for idx, sub in enumerate(subtitles):
+            sub_url = (sub.get("url") or "").strip()
+            if not sub_url:
+                continue
+            suffix = "" if idx == 0 else f".{idx + 1}"
+            out_srt = os.path.join(output_dir, f"{filename}{suffix}.srt")
+            sub_headers = sub.get("headers") or headers
+            try:
+                if download_subtitle_as_srt(sub_url, sub_headers, out_srt, sub.get("format", "vtt")):
+                    saved_subs.append(out_srt)
+            except Exception:
+                pass
+
+    if not is_hls:
+        if progress_cb:
+            progress_cb(pct=0, downloaded_mb=0, speed_mb=0, detail="Đang kết nối...", status="Đang tải HTTP")
+        _download_http_multithread(url, headers, out_file, threads, progress_cb, cancel_event)
+        size_mb = os.path.getsize(out_file) / (1024 * 1024)
+        if progress_cb:
+            progress_cb(pct=100, downloaded_mb=size_mb, speed_mb=0, detail=f"{size_mb:.1f} MB", status="Hoàn tất")
+        return out_file, saved_subs
+
+    # Engine 1: N_m3u8DL-RE if installed on PATH
+    if shutil.which(n_m3u8dl):
+        if progress_cb:
+            progress_cb(pct=10, downloaded_mb=0, speed_mb=0, detail="Đang chạy N_m3u8DL-RE...", status="Đang tải HLS")
+        cmd = [
+            n_m3u8dl,
+            url,
+            "--save-dir",
+            output_dir,
+            "--save-name",
+            filename,
+            "--thread-count",
+            str(threads),
+            "--auto-select",
+        ]
+        for k, v in headers.items():
+            cmd += ["-H", f"{k}: {v}"]
+        subprocess.run(cmd, check=True)
+        size_mb = os.path.getsize(out_file) / (1024 * 1024) if os.path.exists(out_file) else 0
+        if progress_cb:
+            progress_cb(pct=100, downloaded_mb=size_mb, speed_mb=0, detail=f"{size_mb:.1f} MB", status="Hoàn tất")
+        return out_file, saved_subs
+
+    if not shutil.which(ffmpeg_bin):
+        raise RuntimeError("Không tìm thấy FFmpeg trên PATH! Hãy cài FFmpeg trước.")
+
+    if progress_cb:
+        progress_cb(pct=0, downloaded_mb=0, speed_mb=0, detail="Đang đọc playlist .m3u8...", status="Đang phân tích")
+
+    target_url = url
+    text = fetch_text(target_url, headers)
+    if "#EXT-X-STREAM-INF" in text:
+        target_url, picked_audio = pick_best_variant_and_audio(text, target_url)
+        if picked_audio and not audio_url:
+            audio_url = picked_audio
+        text = fetch_text(target_url, headers)
+
+    mux_ok = False
+    expected_dur = 0.0
+
+    if text.lstrip().startswith("#EXTM3U"):
+        tmp_dir = tempfile.mkdtemp(prefix="ss_hls_")
+        try:
+            v_local, expected_dur, _ = _download_track(
+                "Video", text, target_url, headers, tmp_dir, "v", threads, progress_cb, cancel_event
+            )
+            a_local = None
+            if audio_url:
+                try:
+                    a_text = fetch_text(audio_url, headers)
+                    if a_text.lstrip().startswith("#EXTM3U"):
+                        a_local, _, _ = _download_track(
+                            "Audio", a_text, audio_url, headers, tmp_dir, "a", threads, progress_cb, cancel_event
+                        )
+                except Exception:
+                    pass
+
+            if progress_cb:
+                progress_cb(pct=99.0, downloaded_mb=0, speed_mb=0, detail="Đang ghép FFmpeg (+faststart)...", status="Đang ghép MP4")
+
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-allowed_extensions",
+                "ALL",
+                "-protocol_whitelist",
+                "file,crypto,data",
+                "-i",
+                v_local,
+            ]
+            if a_local:
+                cmd += [
+                    "-allowed_extensions",
+                    "ALL",
+                    "-protocol_whitelist",
+                    "file,crypto,data",
+                    "-i",
+                    a_local,
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "1:a:0?",
+                ]
+            cmd += ["-c", "copy", "-fflags", "+genpts", "-movflags", "+faststart", out_file]
+
+            res = subprocess.run(cmd, cwd=tmp_dir, capture_output=True, text=True)
+            if res.returncode == 0:
+                valid, _ = verify_mp4_with_ffprobe(out_file, ffmpeg_bin, expected_dur)
+                if valid:
+                    mux_ok = True
+        except Exception:
+            if cancel_event and cancel_event.is_set():
+                raise
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    if not mux_ok:
+        if cancel_event and cancel_event.is_set():
+            raise RuntimeError("Đã hủy tải")
+        if progress_cb:
+            progress_cb(pct=50.0, downloaded_mb=0, speed_mb=0, detail="Chuyển sang FFmpeg trực tiếp (như VDH)...", status="FFmpeg Direct")
+        _run_ffmpeg_direct(target_url, audio_url, headers, out_file, ffmpeg_bin)
+        valid, reason = verify_mp4_with_ffprobe(out_file, ffmpeg_bin, expected_dur)
+        if not valid:
+            raise RuntimeError(reason)
+
+    size_mb = os.path.getsize(out_file) / (1024 * 1024)
+    if progress_cb:
+        progress_cb(pct=100.0, downloaded_mb=size_mb, speed_mb=0, detail=f"{size_mb:.1f} MB", status="Hoàn tất")
+    return out_file, saved_subs
